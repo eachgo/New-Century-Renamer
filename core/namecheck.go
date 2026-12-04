@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // windowsReserved are the DOS device names that cannot be used as a file
@@ -24,6 +25,12 @@ var windowsReserved = map[string]bool{
 // than one that says up front it cannot do it.
 const windowsIllegal = `<>:"|?*`
 
+// maxNameUnits is the per-component limit on NTFS (and the practical limit
+// on the other mainstream file systems): 255 UTF-16 code units. A rune
+// outside the BMP (emoji, rare CJK) takes two units, so counting runes
+// would let a 200-emoji name look valid and then fail at apply time.
+const maxNameUnits = 255
+
 // CheckName reports why name cannot be used as a file name, or "" when it
 // can. It is the single source of truth for that question: preflight calls
 // it to mark rows in the preview, and the apply loop calls it again before
@@ -35,6 +42,22 @@ const windowsIllegal = `<>:"|?*`
 func CheckName(name string) string {
 	if name == "" {
 		return "新名字是空的"
+	}
+	// Go 字符串可以带非法字节;放过去的话,预览是一个样,写到磁盘
+	// 又是另一个样(或者直接失败),而且没法用名字去撤销。
+	if !utf8.ValidString(name) {
+		return "新名字不是合法的 UTF-8（文件名里有损坏的字节），请修正后再试"
+	}
+	units := 0
+	for _, r := range name {
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	if units > maxNameUnits {
+		return fmt.Sprintf("新名字太长：%d 个 UTF-16 字符，超过文件系统上限 %d", units, maxNameUnits)
 	}
 	if strings.ContainsAny(name, `/\`) {
 		return "新名字里有路径分隔符，会把文件移动到别的目录；更名器只改名不移动文件"
