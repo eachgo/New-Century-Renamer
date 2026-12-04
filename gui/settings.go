@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -67,11 +68,34 @@ type Settings struct {
 
 const settingsFile = "ncreamer-settings.json"
 
-// settingsPath puts ncreamer-settings.json next to the executable.
+// settingsPath 把设置放进用户配置目录。
+//
+// 以前它放在可执行文件旁边。安装到 Program Files / /Applications 之后
+// 那个目录是只读的:非管理员点「保存」永远失败,而失败只写在对话框里
+// 一行小字上;更糟的是某些安装器会把整个目录重置,用户的接口地址和
+// key 跟着一起没。用户配置目录是每个平台约定给"这台机器上这个用户的
+// 设置"的位置,也免得两个 Windows 账户互相覆盖对方的配置。
 func settingsPath() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "ncreamer", settingsFile)
+	}
+	// 拿不到配置目录(极少数容器/受限环境)就退到可执行文件旁边:
+	// 写不进去至少读得到,而且路径是稳定的绝对路径。
 	exe, err := os.Executable()
 	if err != nil {
 		return settingsFile
+	}
+	return filepath.Join(filepath.Dir(exe), settingsFile)
+}
+
+// legacySettingsPath 是旧版放设置的位置(可执行文件旁边)。
+//
+// 只用于"新位置还没有设置文件"时的一次性迁移。返回空串表示拿不到
+// 可执行文件路径,调用方跳过迁移。
+func legacySettingsPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
 	}
 	return filepath.Join(filepath.Dir(exe), settingsFile)
 }
@@ -80,6 +104,10 @@ func settingsPath() string {
 // back up the file it is about to replace, and a test that exercised that
 // against the real location would write next to the test binary.
 var settingsFilePath = settingsPath
+
+// legacySettingsFilePath 同上是 legacySettingsPath 的可替换版本:迁移逻辑
+// 只能在"新位置还没有文件"时验证,而测试不能往测试二进制旁边写文件。
+var legacySettingsFilePath = legacySettingsPath
 
 // defaultJournalPath 把回滚日志放到用户配置目录。
 // 以前是相对路径 .ncreamer-journal.json,跟着进程工作目录走:换个目录
@@ -114,16 +142,79 @@ func LoadSettings() Settings {
 	b, err := os.ReadFile(settingsFilePath())
 	if err == nil {
 		json.Unmarshal(b, &s) // keep defaults for absent fields
+		return s
+	}
+	// 第一次用新版本:设置还在旧位置(可执行文件旁边)。读它,并尽力
+	// 落到新位置——迁移失败不能让设置作废,这次仍然用读到的值。
+	if legacy := legacySettingsFilePath(); legacy != "" && legacy != settingsFilePath() {
+		if old, readErr := os.ReadFile(legacy); readErr == nil {
+			if json.Unmarshal(old, &s) == nil {
+				_ = SaveSettings(s)
+				return s
+			}
+		}
 	}
 	return s
 }
 
 func SaveSettings(s Settings) error {
-	b, _ := json.MarshalIndent(s, "", "  ")
 	// 走 settingsFilePath 而不是 settingsPath:两者平时是同一个函数,
 	// 但测试靠替换这个变量把写盘重定向到临时目录,绕过它就等于让测试
 	// 去改真实的 ncreamer-settings.json。
-	return os.WriteFile(settingsFilePath(), append(b, '\n'), 0o644)
+	return writeFileAtomic(settingsFilePath(), mustJSON(s))
+}
+
+// writeFileAtomic 原子地写一个文件:同目录临时文件 → 写 → Sync → Rename。
+//
+// 直接 os.WriteFile 会在"已经截断、还没写完"的那一瞬间留下半份 JSON。
+// 设置文件是启动时读的:断电或进程被杀之后,下一次启动会解析失败,然后
+// 用默认值把用户的接口地址、key、步骤、分栏宽度全部盖掉。Rename 在同一
+// 文件系统内是原子的,读到的永远是"旧的一整份"或"新的一整份"。
+func writeFileAtomic(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	// 成功路径会把 tmp 置空;其余任何出口都把它删掉,不在用户配置
+	// 目录里留一串 .tmp 垃圾。
+	defer func() {
+		if tmp != "" {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	tmp = ""
+	return nil
+}
+
+// noteSaveError 把设置写盘失败放进底栏。
+//
+// 原来这些路径是 `_ = SaveSettings(...)`:拖动分栏、钉一条规则、折叠分组
+// 都写不进去时,界面一切正常,用户下次启动才发现自己的调整全没了。
+// 内存里的状态仍然有效(这一次能用),但必须说出来它没留下来。
+func (a *app) noteSaveError(what string, err error) {
+	if err == nil {
+		return
+	}
+	a.status = fmt.Sprintf("%s没能存下来：%v", what, err)
 }
 
 // ApplySettings pushes the settings into the core (AI override) and returns

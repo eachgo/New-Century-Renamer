@@ -217,7 +217,9 @@ func TestPreviewErrorSkipsEmptySpecs(t *testing.T) {
 // "起始 / 步长" 里也含 "起始",用它断言等于什么都没测。
 func exact(tt *ui.Tester, name string) (ui.Rect, bool) {
 	for _, n := range tt.AccessAll() {
-		if n.Name == name {
+		// 只认静态文本:数字输入框的 accessible name 也叫「起始」,不筛
+		// RoleText 的话,标签明明被拆掉了也会因为这个 name 而假通过。
+		if n.Role == ui.RoleText && n.Name == name {
 			return n.Bounds, true
 		}
 	}

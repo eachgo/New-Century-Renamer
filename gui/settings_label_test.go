@@ -43,8 +43,41 @@ func TestSettingsLabelColumnFitsTheLongestLabel(t *testing.T) {
 		t.Fatalf("标签列 %g 比最长标签(%g)宽出太多,控件白丢 %g DIP",
 			settingsLabelW, widest, settingsLabelW-widest-8)
 	}
-	if settingsLabelW < widest+8 {
-		t.Fatalf("标签列 %g 装不下最长标签(%g)+行内边距", settingsLabelW, widest)
+	// 行内左右各 8,所以真正留给文字的只有 labelW-16。原来的 +8 只算了
+	// 一侧,84 被当成"能放下 76"——而生产里 76 的文字只会折行。
+	if settingsLabelW < widest+16 {
+		t.Fatalf("标签列 %g 装不下最长标签(%g)+两侧各 8", settingsLabelW, widest)
+	}
+}
+
+// 真实设置面板里的「默认提示词」必须渲染成单行。
+//
+// 上面那条测的是"列宽 vs 12px 下量出来的字宽",但它自己在测试里造了一个
+// 标签——生产代码忘了写 FontSize(12) 时,测试仍然按 12px 量,于是两边
+// 都"通过",真机上却折成「默认提示 / 词」。这里直接量真实对话框里那个
+// 标签的高度,和同一串字在单行里的高度比。
+func TestSettingsLongestLabelRendersOnOneLine(t *testing.T) {
+	a := &app{stepSel: -1, fileSel: -1, settings: defaultSettings()}
+	a.openSettings()
+	tt := ui.NewTester(a.view, 1280, 800)
+	tt.Frame()
+	tt.Frame()
+
+	r, ok := tt.Find("默认提示词")
+	if !ok {
+		t.Fatal("设置面板里找不到「默认提示词」标签")
+	}
+	ref := ui.NewTester(func(c *ui.Context) {
+		ui.Text(c, "默认提示词").FontSize(12)
+	}, 300, 60)
+	ref.Frame()
+	one, ok := ref.Find("默认提示词")
+	if !ok {
+		t.Fatal("参照标签没渲染出来")
+	}
+	if r.H > one.H+1 {
+		t.Fatalf("「默认提示词」折行了:实际高 %v,单行高 %v(标签列内宽只有 %v)",
+			r.H, one.H, settingsLabelW-16)
 	}
 }
 

@@ -96,10 +96,6 @@ type app struct {
 	// 一次 300 个文件的批量配上慢模型是十几分钟,而窗口只能干等——
 	// 用户唯一的出路是杀进程,那会把已经算出来的结果一起丢掉。
 	aiCancel context.CancelFunc
-	// aiStopped 记录"这一轮是被用户停掉的"。取消会让还没发的请求
-	// 以 errAICanceled 结束,但底栏不该把整批文件标成红字:用户自己
-	// 按的停止,不是接口坏了。
-	aiStopped bool
 	// planGen/planKey 是"算出现在这份 a.ops 时,文件清单是什么样":
 	// filesGen 在清单任何变化(增删、重排、等量替换)时自增,planKey 是
 	// 有序路径的摘要。只比"步骤 + 文件数"会漏掉重排和等量替换——那两种
@@ -256,6 +252,27 @@ type app struct {
 	// 流水线凭什么不能。
 	recoveredSteps []guiRule
 	recoveredAt    time.Time
+	// confirmDeleteFlow 是"用户流程删除"的两步确认:值是被点名的那条
+	// 流程名。删除没有撤回栈(流程存在设置文件里,删掉就是删掉),所以
+	// 它和清空列表一样必须先挂一次确认。
+	confirmDeleteFlow string
+	// frameDark / frameDarkSet 让 view() 这一帧只查一次系统外观。
+	// themeSrc / themeApplied 记着上次交给框架的 ThemeSource,同一个值
+	// 不重复调(见 syncWindowTheme)。
+	frameDark    bool
+	frameDarkSet bool
+	themeSrc     mygo.ThemeSource
+	themeApplied bool
+	// journalCache 按 (路径, 大小, mtime) 缓存"上次那批"的摘要。
+	// 底栏每帧都要读它来决定「撤销上次（N 个）」和 Tooltip,而那是一整个
+	// JSON 文件的解析 + 每行重新校验;执行/撤销之后才需要重读。
+	journalCache    core.JournalSummary
+	journalCacheKey string
+	journalCacheOK  bool
+	// aiCalls 是 aiCallCount 的缓存:同一份计划 + 同一串步骤,请求数不会变。
+	aiCalls    int
+	aiCallsKey string
+	aiCallsOK  bool
 }
 
 // dragOverProbe 让测试造出"文件正被拖在窗口上方"这一帧。Tester 没有只发
@@ -267,12 +284,17 @@ func (a *app) view(c *ui.Context) {
 	// 后台工作把结果排在这里:谁构建这一帧,谁就在 UI 线程上执行它们。
 	a.drainUI()
 	dt := a.currentTheme()
-	dark := a.isDark()
+	a.frameDark = a.computeIsDark()
+	a.frameDarkSet = true
+	defer func() { a.frameDarkSet = false }()
+	dark := a.frameDark
 	if dark {
 		c.SetTheme(dt.dark)
 	} else {
 		c.SetTheme(dt.light)
 	}
+	// 外观(不只内容)也要同步:窗口按钮由系统画,不读 c.SetTheme。
+	a.syncWindowTheme()
 	a.syncWindowBorder(dt, dark)
 	// 逃生键:模式类状态必须能被一键解除,用户不会被困在里面。
 	// 导入确认排在最前:它盖在设置面板上面,按 Esc 该先关最上面那层,
@@ -326,8 +348,9 @@ func (a *app) view(c *ui.Context) {
 		}
 		a.lastSpec = spec
 	}
+	winW, _ := c.Size()
 	if a.splitL == 0 {
-		a.splitL, a.splitM = 220, 330
+		a.splitL, a.splitM = 220, defaultSplitM(winW)
 		// 上一次运行拖过的位置优先于默认值:分栏宽度是"调过一次就不想
 		// 再调"的东西,而它原来只活在内存里。
 		if a.settings.SplitL > 0 {
@@ -372,7 +395,10 @@ func (a *app) view(c *ui.Context) {
 			// 帮助入口:一整个目录的功能、模板变量表、NFO 编号、清单回填,
 			// 全靠试是学不会的。放标题栏而不是目录里——它不属于管道。
 			// (不写具体条数:目录会增删,注释里的数字迟早对不上。)
-			help := ui.ButtonBase(c).Size(26, 26).Radius(26 / 2).Padding(0).Tooltip("帮助 F1")
+			// 只有一个 "?" 字形,不挂 Label 时 UIA 树里的可读名是空串:
+			// 读屏念到一个没有名字的按钮。设置那颗齿轮已经这么修过。
+			help := ui.ButtonBase(c).Size(26, 26).Radius(26 / 2).Padding(0).
+				Label("帮助").Tooltip("帮助 F1")
 			if help.Hovered() {
 				help = help.Background(t.SurfaceHover)
 			}
@@ -417,7 +443,6 @@ func (a *app) view(c *ui.Context) {
 		// 中/右栏那一层要知道自己实际有多宽:外层减掉两侧内边距与缝、
 		// 再减掉左栏,剩下的才是它能分的。用窗口宽度做夹紧会把右栏
 		// 压到几十 DIP。
-		winW, _ := c.Size()
 		secondW := winW - 2*8 - 10 - a.splitL
 		a.splitPanes(c, &a.splitL,
 			func() { a.catalogView(c) },
@@ -441,9 +466,19 @@ func (a *app) view(c *ui.Context) {
 	// 所以记在帧尾,给下一帧的 handleShortcuts 用。
 	a.fileFocus = a.table.FocusWithin(c)
 	// 目录被裁掉的那半行字,要淡出而不是硬切在一条直线上。
-	if a.catalogHasMore() {
+	//
+	// 弹窗打开时不能画:这层渐隐是 Overlay(窗口级、盖在所有内容之上),
+	// 而模态的遮罩也在同一层。渐隐渐变到的是"目录底下的栏底色",它在
+	// 遮罩之上就把那一条刷成了亮色——实机截图里就是一条刺眼的白横条。
+	// 弹窗期间目录本来就不可交互,这条提示没有意义。
+	if a.catalogHasMore() && !a.modalOpen() {
 		a.fadeEdge(c, a.catScroll, a.currentTheme().panes(a.isDark()).base)
 	}
+}
+
+// modalOpen reports whether any modal dialog is on screen.
+func (a *app) modalOpen() bool {
+	return a.settingsOpen || a.flowOpen || a.helpOpen || a.importOpen
 }
 
 // fadeEdge 在滚动视口的底边盖一条渐变色,让被裁掉的那半行字淡出而不是
@@ -508,7 +543,10 @@ func (a *app) statusBar(c *ui.Context) {
 				ui.Text(c, fmt.Sprintf("%d/%d", done, total)).FontSize(12).TextColor(t.TextMuted)
 			}
 		} else if a.status != "" {
-			ui.Text(c, a.status).FontSize(12).TextColor(a.statusColor(t)).SingleLine().Ellipsis("…")
+			// 900px 最小窗口下这一行必然省略。Tooltip 让悬停能看到完整
+			// 那句话——失败原因往往就在被截掉的后半句里。
+			ui.Text(c, a.status).FontSize(12).TextColor(a.statusColor(t)).SingleLine().Ellipsis("…").
+				Tooltip(a.status)
 		} else {
 			// 空态只陈述事实,不指挥用户点某个按钮——此刻"执行更名"是禁用的,
 			// 让文案指向它等于把人引到一堵墙上。
@@ -803,9 +841,9 @@ func (a *app) catalogView(c *ui.Context) {
 		// 但鼠标用户得有个看得见的出口——"0 命中"是个死路,没有出口就
 		// 只剩"猜是哪个字错了"。
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c, &a.palQuery).Placeholder("筛选功能…").Grow(1)
+			ui.TextInput(c, &a.palQuery).Placeholder("筛选功能…").Grow(1).Label("筛选功能")
 			if strings.TrimSpace(a.palQuery) != "" {
-				if softButton(c, "×", true).Radius(6).Tooltip("清空搜索").Clicked() {
+				if softButton(c, "×", true).Radius(6).Label("清空搜索").Tooltip("清空搜索").Clicked() {
 					a.palQuery = ""
 					a.folded = nil
 				}
@@ -901,7 +939,9 @@ func (a *app) catalogView(c *ui.Context) {
 					// 取到了,再挂一个同名 Label 会多出一个覆盖整行的标签节点,
 					// tt.Find 就匹配到那一层(x 等于按钮左缘),而条目里的文字
 					// 本来才是它的位置。
-					item := ui.ButtonBase(c).Fill().Radius(6).Padding(2, 0).PaddingEnd(10).Tooltip(d.desc)
+					// Gap(6):图标和中文名之间必须有缝。没有 gap 时「Y筛选文件」
+					// 是贴在一起的,图标像文字的第一个笔画。
+					item := ui.ButtonBase(c).Fill().Gap(6).Radius(6).Padding(2, 0).PaddingEnd(10).Tooltip(d.desc)
 					pinned := a.isPinned(d.id)
 					switch {
 					case sel == d.id:
@@ -1006,7 +1046,7 @@ func (a *app) persistFolded() {
 	for k, v := range a.folded {
 		a.settings.Folded[k] = v
 	}
-	_ = SaveSettings(a.settings)
+	a.noteSaveError("折叠状态", SaveSettings(a.settings))
 }
 
 func (a *app) togglePin(id string) {
@@ -1229,6 +1269,7 @@ func (a *app) stepsView(c *ui.Context) {
 	if a.pickMode && len(a.steps) == 0 {
 		a.pickMode = false
 		a.chosen.Clear()
+		a.confirmChosen = false
 	}
 	revealRow := -1
 	if a.stepScrollTo >= 0 && a.revealLeft > 0 {
@@ -1280,6 +1321,9 @@ func (a *app) stepsView(c *ui.Context) {
 				// 随之消失。留着集合会让"开关是关的、多选却还在"。
 				if !a.pickMode {
 					a.chosen.Clear()
+					// 多选关掉之后,"确认删除所选"这条待确认也没有归属了:
+					// 再点一下工具栏的同名按钮不该删掉一批已经取消选择的步骤。
+					a.confirmChosen = false
 				}
 			}
 		})
@@ -1338,8 +1382,11 @@ func (a *app) stepsView(c *ui.Context) {
 			if showGroupChip {
 				chipMax -= 90
 			}
-			if chipMax < 120 {
-				chipMax = 120
+			// 不再用 120 当下限硬撑:下限一旦大于真实可用宽度,胶囊就会
+			// 顶着类别胶囊和色条往右挤,省略号反而更早出现。宽窗口的
+			// 余量来自 defaultSplitM(中栏跟着窗口变宽),不是来自这里。
+			if chipMax < 60 {
+				chipMax = 60
 			}
 			if chipMax > 320 {
 				chipMax = 320
@@ -1433,6 +1480,12 @@ func (a *app) stepsView(c *ui.Context) {
 									}
 								}
 								ui.Text(c, fmt.Sprintf("%d.", i+1)).FontSize(12).TextColor(numCol).Width(22).TextAlign(ui.End)
+								// 出错的那一步在列表里就要看得出来:只在右栏顶部
+								// 说"第 2 步有问题",用户还得回列表数到第二行。
+								if i == a.previewErrStep && a.previewErr != "" {
+									ui.Text(c, "⚠").FontSize(12).TextColor(t.Danger).Shrink(0).
+										Tooltip("这一步有问题：" + a.previewErr)
+								}
 								// 全部步骤统一左对齐(设计书:不要在同一列表里混用对齐);
 								// 流程控制靠类别胶囊 + 范围色条区分,不再靠居中
 								if s.opFlow {
@@ -1504,6 +1557,10 @@ func (a *app) stepsView(c *ui.Context) {
 						ui.Text(c, fmt.Sprintf("第 %d 步 / 共 %d 步", a.stepSel+1, len(a.steps))).
 							FontSize(12).TextColor(t.TextMuted).SingleLine().Shrink(0)
 						ui.Text(c, r.opLabel).Bold().SingleLine().Shrink(1).Ellipsis("…")
+						if a.previewErrStep == a.stepSel && a.previewErr != "" {
+							ui.Text(c, "有问题").FontSize(12).Padding(1, 8).Radius(6).
+								Background(t.Danger.Alpha(0.15)).TextColor(t.Danger).Shrink(0)
+						}
 					})
 					if r.opDesc != "" {
 						ui.Text(c, r.opDesc).FontSize(12).TextColor(t.TextMuted)
@@ -1533,7 +1590,14 @@ func (a *app) stepsView(c *ui.Context) {
 					// 几乎关闭,固定 96 的标签加上控件在那种宽度下会顶出栏外。
 					// 减去卡片左右各 10 的内边距,再留出滚动条的余量。
 					formW := a.splitM - 20 - 12
-					ui.Scroll(c).Grow(1).Children(func() { r.paramsEditor(c, t, formW) })
+					bad := a.previewErrStep == a.stepSel && a.previewErr != ""
+					if bad {
+						// 就地报错:把 core 的完整原因摆在参数正上方,而不是
+						// 让用户去右栏顶部那行小字里找。previewErr 已经翻成
+						// "第 N 步「名称」：…"的人话(见 specErrText)。
+						ui.Text(c, a.previewErr).FontSize(12).TextColor(t.Danger).MaxLines(2)
+					}
+					ui.Scroll(c).Grow(1).Children(func() { r.paramsEditor(c, t, formW, bad, a.previewErr) })
 					// Wrap:中栏拖窄时四个按钮横排必然出界,"复制"会被卡片
 					// 右缘裁掉一半。宁可换行,也不能让按钮消失。
 					ui.Row(c).Gap(8).Wrap().Children(func() {
@@ -1703,6 +1767,9 @@ func (a *app) deleteStep(i int) {
 	st := a.steps[i]
 	a.pushStepUndo(st, i)
 	a.steps = append(a.steps[:i], a.steps[i+1:]...)
+	// 多选集合里如果正好有这一步,它现在指向一个不存在的 uid:
+	// 批量条的计数会多算一个,「删除所选」按下去也少删一条。
+	a.chosen.Remove(st.opUID)
 	if a.stepSel >= len(a.steps) {
 		a.stepSel = len(a.steps) - 1
 	}
@@ -2114,6 +2181,32 @@ func (a *app) dropZone(c *ui.Context, availW float32) {
 	})
 }
 
+// previewErrBanner 是"一个名字都算不出来"的那条红条。
+//
+// 有文件时它在列表上方;没有文件时它也得在——空清单 + 非法正则时,
+// 用户正在搭管道,还没有结果可看,错误提示不能只落在最左下角那行
+// 灰字上(实测那里的颜色是 (113,113,122),和普通状态一模一样)。
+func (a *app) previewErrBanner(c *ui.Context, t *ui.Theme) {
+	if a.previewErr == "" {
+		return
+	}
+	ui.Row(c).FillWidth().Gap(6).Padding(4, 8).Radius(6).
+		Background(t.Danger.Alpha(0.14)).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "预览算不出来").FontSize(12).TextColor(t.Danger).Shrink(0)
+		ui.Spacer(c)
+		ui.Text(c, a.previewErr).FontSize(12).TextColor(t.Danger).MaxWidth(280).
+			SingleLine().Ellipsis("…").Tooltip(a.previewErr)
+		// 知道是哪一步写坏了,就直接把人送到那一步的编辑器:
+		// 光说"第 3 步有问题",用户还得回列表里数到第三行。
+		if a.previewErrStep >= 0 && a.previewErrStep < len(a.steps) {
+			if softButton(c, "去修这一步", true).Radius(6).
+				Tooltip("选中出问题的那一步，右边就是它的参数").Clicked() {
+				a.focusStep(a.previewErrStep)
+			}
+		}
+	})
+}
+
 func (a *app) filesView(c *ui.Context) {
 	t := c.Theme()
 	// 右栏自己有多宽:分隔缝能一路拖到几乎关闭,那时元数据行的三颗
@@ -2189,6 +2282,13 @@ func (a *app) filesView(c *ui.Context) {
 				addBtn := tonalButton(c, "添加文件…", true).Tooltip(shortcutTip("Ctrl+O"))
 				if addBtn.Clicked() {
 					a.startAddFilesDialog()
+				}
+				// 空态里有「添加文件夹…」,一有文件就消失:想再加一个目录
+				// 只能清空重来,或者把文件夹拖进来。文件夹和文件是同一件
+				// 事(往清单里加东西),入口不该只在空屏上存在。
+				folderBtn := tonalButton(c, "添加文件夹…", true).Tooltip("把一个文件夹直接里面的文件加进来，按文件夹分组")
+				if folderBtn.Clicked() {
+					a.startAddFolderDialog()
 				}
 				// 按钮只说"清单",不说"CSV":用户不知道 CSV 里存了什么,
 				// 更不知道它为什么能救回被改乱的名字。解释放进 Tooltip,
@@ -2281,6 +2381,12 @@ func (a *app) filesView(c *ui.Context) {
 			// 它一直占着内存(31 个文件的 fileInfo)。
 			a.dropClearUndo()
 		}
+		// 整轮预览算不出来:这条必须在空清单分支之前画。以前它只在
+		// "有文件"那一支里,于是刚打开程序、还没加文件,把正则写坏
+		// (`[unclosed`)之后整屏没有任何错误标记——输入框不红、步骤行
+		// 不标、右栏一片空白,只有最左下角一行 12px 灰字。空清单恰恰是
+		// 最需要就地报错的时候:用户正在一步步搭管道,还没有结果可看。
+		a.previewErrBanner(c, t)
 		if len(a.files) == 0 {
 			a.dropZone(c, innerW)
 		} else {
@@ -2348,27 +2454,6 @@ func (a *app) filesView(c *ui.Context) {
 						}
 					} else if outlinedButton(c, "撤销上次", !a.busy && a.journalExists()).Clicked() {
 						a.armConfirm("undo")
-					}
-				})
-			}
-			// 整轮预览算不出来:这是"一个都算不出来",和下面那条"某几个
-			// 文件改不成"是两回事,所以单独一条、颜色更重。以前这条分支
-			// 只清空 a.ops,右栏于是只剩光秃秃的文件名——用户看不出
-			// 是"没配步骤"还是"步骤写错了",更不知道错在哪。
-			if a.previewErr != "" {
-				ui.Row(c).FillWidth().Gap(6).Padding(4, 8).Radius(6).
-					Background(t.Danger.Alpha(0.14)).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "预览算不出来").FontSize(12).TextColor(t.Danger).Shrink(0)
-					ui.Spacer(c)
-					ui.Text(c, a.previewErr).FontSize(12).TextColor(t.Danger).MaxWidth(280).
-						SingleLine().Ellipsis("…").Tooltip(a.previewErr)
-					// 知道是哪一步写坏了,就直接把人送到那一步的编辑器:
-					// 光说"第 3 步有问题",用户还得回列表里数到第三行。
-					if a.previewErrStep >= 0 && a.previewErrStep < len(a.steps) {
-						if softButton(c, "去修这一步", true).Radius(6).
-							Tooltip("选中出问题的那一步，右边就是它的参数").Clicked() {
-							a.focusStep(a.previewErrStep)
-						}
 					}
 				})
 			}
@@ -3166,6 +3251,12 @@ func (a *app) addPaths(paths []string) {
 	// 或「还没有步骤」),先写就被它整句覆盖——用户拖进一个带子文件夹的
 	// 目录,看到的仍是那句常规状态,永远不知道少加了几个。
 	a.status = fmt.Sprintf("已添加，共 %d 个文件", len(a.files)) + note
+	// 预览刚刚失败(规则写错了)时,"已添加 N 个文件"不能把它盖掉:
+	// 用户拖进文件后看到的最后一句必须是"算不出来 + 原因",否则
+	// 加文件成功这件事会把真正要修的东西顶出屏幕。
+	if a.previewErr != "" {
+		a.status += "；预览算不出来：" + a.previewErr
+	}
 	a.update() // addPaths runs off the view pass (dialogs, drops)
 }
 
@@ -3272,7 +3363,15 @@ func (a *app) startPickAndAdd(opts mygo.OpenDialogOptions) {
 
 func (a *app) finishPickAndAdd(paths []string, err error) {
 	a.busy = false
-	if err != nil || len(paths) == 0 {
+	if err != nil {
+		// 真错误和"用户按了取消"不是一回事:取消该安静收场,而选择器
+		// 打不开/权限不足必须说出来——以前两者都落到 status="" 上,
+		// 用户点了「添加文件…」什么都没发生,也不知道为什么。
+		a.status = "选择文件失败：" + err.Error()
+		a.update()
+		return
+	}
+	if len(paths) == 0 {
 		a.status = ""
 		a.update()
 		return
@@ -3310,7 +3409,12 @@ func (a *app) startExportCSV() {
 
 func (a *app) finishExportCSV(out string, err error) {
 	a.busy = false
-	if err != nil || out == "" {
+	if err != nil {
+		a.status = "导出清单失败：" + err.Error()
+		a.update()
+		return
+	}
+	if out == "" {
 		a.status = ""
 		a.update()
 		return
@@ -3370,7 +3474,12 @@ func (a *app) startImportCSV() {
 
 func (a *app) finishImportCSV(paths []string, err error) {
 	a.busy = false
-	if err != nil || len(paths) == 0 {
+	if err != nil {
+		a.status = "导入清单失败：" + err.Error()
+		a.update()
+		return
+	}
+	if len(paths) == 0 {
 		a.status = ""
 		a.update()
 		return
@@ -3684,7 +3793,19 @@ func (a *app) stepSpecs() []string {
 //
 // 用 \x00 拼接而不是直接连:两步各自写成 "A|B" 与 "A" + "|B" 时,连起来
 // 是同一个字符串,而它们是两条不同的管道。NUL 不会出现在规则文本里。
-func (a *app) specKey() string { return strings.Join(a.stepSpecs(), "\x00") }
+//
+// 每一步都带上下标,空步骤也算一步。只拼 fullSpec 会漏掉"加了一条还没
+// 填的步骤":它的 spec 是空串,被 stepSpecs 跳过,指纹完全不变,于是
+// 标题已经是「任务步骤（2）」、底栏还写着「1 步已排好」,而且实时预览
+// 也不重算——用户以为新加的那一步被吞了。加了下标之后,任何增删/重排/
+// 参数改动都会换指纹。
+func (a *app) specKey() string {
+	parts := make([]string, len(a.steps))
+	for i := range a.steps {
+		parts[i] = strconv.Itoa(i) + ":" + a.steps[i].fullSpec()
+	}
+	return strings.Join(parts, "\x00")
+}
 
 // planStale 报"现在这份 a.ops 是不是按过期的步骤/文件清单算出来的"。
 //
@@ -3741,7 +3862,6 @@ func (a *app) previewAsync() {
 	a.busyStart = time.Now()
 	a.status = "正在联网命名，模型思考中…"
 	a.setAIProgress(0, 0)
-	a.aiStopped = false
 	// 取消句柄要在起后台之前就备好:用户可能在第一个请求还没发出去时
 	// 就点停止,那时候 aiCancel 必须是有效的。
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -3815,13 +3935,18 @@ func (a *app) aiProgress() (done, total int) {
 
 func (a *app) preview() { a.previewSync(false) }
 
+// previewNetwork 是显式「预览（AI 联网命名）」的同步入口:只有它允许
+// 预览路径调用远端模型。它给测试与无窗口路径用;窗口里走 previewAsync。
+func (a *app) previewNetwork(withProgress bool) {
+	a.previewRun(context.Background(), true, withProgress)
+}
+
 // stopAI 是「停止」按钮:放开还没发出去的请求,并把底栏从"模型思考中"
 // 换成人话。已经发出去的那几个会以取消错误返回,由 previewRun 收尾。
 func (a *app) stopAI() {
 	if a.aiCancel == nil {
 		return
 	}
-	a.aiStopped = true
 	a.aiCancel()
 	a.status = "已停止联网命名"
 	a.update()
@@ -3854,15 +3979,35 @@ func (a *app) stepForSpec(n int) (int, bool) {
 // aiCallCount 是这次执行会发出的 AI 请求数。规则解析失败时返回 0:
 // 那种情况下执行按钮本来就是灰的,不必再报一个数字。
 func (a *app) aiCallCount() int {
+	key := fmt.Sprintf("%d|%s|%s", a.filesGen, a.filesSignature(), a.specKey())
+	if a.aiCallsOK && a.aiCallsKey == key {
+		return a.aiCalls
+	}
 	rules, err := core.ParseRules(a.stepSpecs())
+	n := 0
+	if err == nil {
+		paths := make([]string, len(a.files))
+		for i, f := range a.files {
+			paths[i] = f.path
+		}
+		n = core.AICallCount(rules, paths)
+	}
+	// 只缓存"当前计划"的结果:计划或步骤一变,key 就不一样了。
+	a.aiCalls, a.aiCallsKey, a.aiCallsOK = n, key, true
+	return n
+}
+
+// journalKey 是日志文件的身份 (路径, 大小, mtime)。原子写(rename)会换
+// inode 并更新 mtime,所以这三个值足以判断"文件变了没有"。
+func (a *app) journalKey() string {
+	if a.settings.Journal == "" {
+		return ""
+	}
+	st, err := os.Stat(a.settings.Journal)
 	if err != nil {
-		return 0
+		return "missing:" + a.settings.Journal
 	}
-	paths := make([]string, len(a.files))
-	for i, f := range a.files {
-		paths[i] = f.path
-	}
-	return core.AICallCount(rules, paths)
+	return fmt.Sprintf("%s|%d|%d", a.settings.Journal, st.Size(), st.ModTime().UnixNano())
 }
 
 // specErrText 把 core 的「规则 N：…」换成「第 N 步「步骤名」：…」。
@@ -3922,14 +4067,19 @@ func (a *app) specErrAt(msg string) (int, string, bool) {
 	return i, tail, true
 }
 
-// previewSync runs the pipeline. withProgress=true wires the AI prefetch's
-// progress into the status bar; the live (in-view-pass) preview leaves it off
-// because it never runs AI steps — addPaths skips the auto-preview for those.
+// previewSync 是即时/同步预览:任何 UI 动作(排序、拖动、删一行、加文件)
+// 都会走到这里,而它**绝不联网**。
+//
+// 以前"含 AI 步骤不自动重算"这条守卫只写在 view() 的实时预览判断和
+// addPaths 里,于是同一批数据还有别的入口:排序、拖动重排、删单个文件
+// 都直接调 preview()——选中「按大小」的一瞬间,主线程就对着几十个文件
+// 发几十个模型请求,窗口卡住几十秒,而且用户只是想换个排序。守卫必须
+// 下沉到预览函数本身,而不是依赖每个入口各自记得检查。
+//
+// withProgress=true 把 AI 预取进度接到状态栏;同步预览不会发请求,所以
+// 它永远用不到——保留参数是为了 previewNetwork 与后台路径共用一个签名。
 func (a *app) previewSync(withProgress bool) {
-	// 同步预览不联网(AI 步骤不走这条路),所以它永远不是"被停掉的"。
-	// 不清这个标记的话,停过一次之后每一次实时预览都会说"已停止"。
-	a.aiStopped = false
-	a.previewRun(context.Background(), withProgress)
+	a.previewRun(context.Background(), false, withProgress)
 }
 
 // previewOutcome 是"这一轮预览算出了什么"。它是纯数据:worker 交回来
@@ -3951,11 +4101,46 @@ func (a *app) computePreview(runCtx context.Context, specs, paths []string, prog
 	return previewOutcome{ops: ops, stopped: runCtx.Err() != nil}
 }
 
-// previewRun 是 previewSync 的带 context 版本。
-func (a *app) previewRun(runCtx context.Context, withProgress bool) {
+// previewRun 是预览的唯一实现。allowAI=false 时,只要步骤里有 <AI:…>
+// 就只做本地解析并保留旧计划,绝不发起远端请求。
+func (a *app) previewRun(runCtx context.Context, allowAI, withProgress bool) {
 	snap := a.snapshotPlan()
-	out := a.computePreview(runCtx, a.stepSpecs(), a.paths(), a.aiPrefetchHook(withProgress))
+	specs := a.stepSpecs()
+	if !allowAI && specsNeedAI(specs) {
+		// 规则本身写坏了(非法正则、括号不配对)不需要联网就能判断:
+		// 这一类错误要立刻显示,而不是等用户点了预览才知道。
+		if _, err := core.ParseRules(specs); err != nil {
+			a.commitPreview(previewOutcome{parseErr: err}, snap)
+			return
+		}
+		a.deferAIPlan()
+		return
+	}
+	out := a.computePreview(runCtx, specs, a.paths(), a.aiPrefetchHook(withProgress))
 	a.commitPreview(out, snap)
+}
+
+// specsNeedAI reports whether any rule spec calls the model (<AI:...>).
+func specsNeedAI(specs []string) bool {
+	for _, s := range specs {
+		if strings.Contains(s, "<AI:") {
+			return true
+		}
+	}
+	return false
+}
+
+// deferAIPlan 是"含 AI 步骤的改动没有自动重算"时界面该说的话。
+//
+// 旧计划保留不动:它仍然按原来的文件顺序对齐,而 planGen/planKey 已经
+// 和当前清单不一致,「执行更名」会被闸门挡住——不会把新名字写到别的
+// 文件上。用户点一次「预览」就能拿到新计划。
+func (a *app) deferAIPlan() {
+	if len(a.ops) == 0 {
+		a.status = "含 AI 步骤：点「预览」联网计算新名字"
+		return
+	}
+	a.status = "含 AI 步骤：改动没有自动重算，点「预览」联网算一遍再执行"
 }
 
 // commitPreview 把一轮预览的结果落到界面上。必须在 UI 线程上调用。
@@ -4048,6 +4233,12 @@ func (a *app) commitPreview(out previewOutcome, snap planSnapshot) {
 // 用 ui.Cmd 而不是 ui.Ctrl:macOS 上 Cmd 就是 Super,其它平台是 Ctrl,
 // 硬写 Ctrl 会让 Mac 用户按不出来。
 func (a *app) handleShortcuts(c *ui.Context) {
+	// F1 是帮助,不是编辑动作:多选开着的时候它也该能按。
+	// 以前整段快捷键在 pickMode 时直接 return,于是"点开多选之后按 F1
+	// 没反应"——一个只读入口被一个编辑模式关掉了。
+	if !a.settingsOpen && !a.importOpen && c.Shortcut(0, ui.KeyF1) {
+		a.openHelp()
+	}
 	// 对话框/面板开着时不接管:它们有自己的 Esc 与默认按钮,
 	// 底下这层要是还响应 Ctrl+O,就成了"看不见的窗口在后台动作"。
 	if a.settingsOpen || a.pickOpen || a.pickMode || a.importOpen || a.flowOpen {
@@ -4055,9 +4246,6 @@ func (a *app) handleShortcuts(c *ui.Context) {
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyO) && !a.busy {
 		a.startAddFilesDialog()
-	}
-	if c.Shortcut(0, ui.KeyF1) {
-		a.openHelp()
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyComma) {
 		a.openSettings()
@@ -4155,6 +4343,7 @@ func (a *app) dropConfirm() {
 	a.confirmUndo = false
 	a.confirmApply = false
 	a.confirmFlow = false
+	a.confirmDeleteFlow = ""
 	a.confirmAt = time.Time{}
 }
 
@@ -4170,14 +4359,7 @@ func firstErrText(ops []core.RenameOp) string {
 }
 
 // hasAIStep reports whether any step needs the network (<AI:...>).
-func (a *app) hasAIStep() bool {
-	for _, s := range a.stepSpecs() {
-		if strings.Contains(s, "<AI:") {
-			return true
-		}
-	}
-	return false
-}
+func (a *app) hasAIStep() bool { return specsNeedAI(a.stepSpecs()) }
 
 // journalInfoNames 是"还能回滚的那批"的名字,只用来数个数。
 func (a *app) journalInfoNames() []string {
@@ -4202,7 +4384,19 @@ func (a *app) journalInfo() (core.JournalSummary, bool) {
 	if a.settings.Journal == "" {
 		return core.JournalSummary{}, false
 	}
-	return core.ReadJournalSummary(a.settings.Journal)
+	key := a.journalKey()
+	if a.journalCacheOK && a.journalCacheKey == key {
+		return a.journalCache, true
+	}
+	sum, ok := core.ReadJournalSummary(a.settings.Journal)
+	if !ok {
+		// 空日志/读不到:记住"这一版没有可撤回的",下次同样的文件状态
+		// 不必再解析一遍。文件一变 key 就变,不会把"后来写进去的"漏掉。
+		a.journalCache, a.journalCacheKey, a.journalCacheOK = core.JournalSummary{}, key, false
+		return sum, false
+	}
+	a.journalCache, a.journalCacheKey, a.journalCacheOK = sum, key, true
+	return sum, true
 }
 
 // undoTip 是"撤销上次"悬停时的说明:什么时候改的、前三个文件名。
@@ -4232,6 +4426,10 @@ func (a *app) statusColor(t *ui.Theme) ui.Color {
 	switch {
 	case a.busy:
 		return t.TextMuted
+	// 整轮预览失败是错误,不能按普通状态灰字显示:以前它和"已添加 3 个
+	// 文件"长同一个样子,用户扫底栏根本不会停在这句话上。
+	case a.previewErr != "":
+		return t.Danger
 	case strings.Contains(a.status, "失败") || strings.Contains(a.status, "有问题"):
 		return t.Danger
 	case strings.Contains(a.status, "已撤销") || strings.Contains(a.status, "成功"):
@@ -4309,30 +4507,14 @@ func (a *app) finishApply(s *applySnapshot, rep core.ApplyReport, err error) {
 			a.ops[i] = s.plan[i]
 		}
 	}
-	a.applied = true
-	if err != nil {
-		a.status = "执行出错：" + err.Error()
-	} else {
-		// 数字直接来自执行者:它在 os.Rename 成功的那一刻就记了一笔。
-		// 以前是回头遍历 plan 看 op.Applied 反推,那是可变状态——绕过
-		// 主按钮的 Disabled 重入一次,就能得到"底栏绿字成功、满屏行里
-		// 写着失败"。现在计数和磁盘上发生的事是同一次观测。
-		ok, failed := rep.Renamed, rep.Failed
-		// 只报告这一次真的发生了什么:"失败"不该把"名字没变化、无需处理"
-		// 的文件也算进去,那会让一次干净的批量看起来像出了很多错。
-		if ok == 0 {
-			a.status = fmt.Sprintf("没有文件被更名，失败 %d", failed)
-			if failed == 0 {
-				a.status = "没有文件需要更名"
-			}
-		} else if failed == 0 {
-			// 一次干净的成功不该带"失败 0"这条尾巴:它读起来像"出了 0 个
-			// 错",而用户扫底栏时只认"失败"两个字——见到就要去找是哪几个
-			// 文件出了问题。没有失败就一个字都不提。
-			a.status = fmt.Sprintf("成功 %d；可用“撤销上次”退回", ok)
-		} else {
-			a.status = fmt.Sprintf("成功 %d，失败 %d；可用“撤销上次”退回", ok, failed)
-		}
+	// 先把磁盘上的结果落到界面:**不管 err 是什么**。err 是"日志没写成"
+	// 那一类收尾错误,而 os.Rename 已经发生了——旧代码在 err != nil 时
+	// 整段跳过刷新,于是行里还显示旧名字、底栏写着"执行出错",磁盘上
+	// 却已经是新名字,界面和磁盘当场对不上。
+	if rep.Renamed > 0 {
+		a.applied = true
+		a.appliedAt = time.Now()
+		a.appliedCount = rep.Renamed
 		for i := range a.files {
 			if i < len(a.ops) && a.ops[i].Applied {
 				fi := statFileKeepGroup(filepath.Join(a.ops[i].Dir, a.ops[i].NewName), a.files[i].group)
@@ -4340,17 +4522,56 @@ func (a *app) finishApply(s *applySnapshot, rep core.ApplyReport, err error) {
 				a.files[i] = fi
 			}
 		}
-		if ok > 0 {
-			a.appliedAt = time.Now()
-			a.appliedCount = ok
-			a.startFlash()
-		}
 		a.assignExtColors(a.currentTheme())
+		a.startFlash()
+	} else {
+		// 一个都没改成就没有"刚才那批"可撤回:横幅不该亮着。
+		a.applied, a.appliedAt, a.appliedCount = false, time.Time{}, 0
+	}
+	// 数字直接来自执行者:它在 os.Rename 成功的那一刻就记了一笔。
+	// 以前是回头遍历 plan 看 op.Applied 反推,那是可变状态——绕过
+	// 主按钮的 Disabled 重入一次,就能得到"底栏绿字成功、满屏行里
+	// 写着失败"。现在计数和磁盘上发生的事是同一次观测。
+	var parts []string
+	if rep.Renamed > 0 {
+		parts = append(parts, fmt.Sprintf("成功 %d", rep.Renamed))
+	}
+	if rep.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d", rep.Failed))
+	}
+	if rep.Skipped > 0 {
+		// 跳过的是"进来就带着上一轮错误、这一轮没试"的行:它们不是这次
+		// 的失败,但也没改成,底栏必须说,否则"成功 3"会让人以为整批
+		// 都处理完了。
+		parts = append(parts, fmt.Sprintf("跳过 %d", rep.Skipped))
+	}
+	switch {
+	case err != nil && rep.Renamed == 0:
+		a.status = "执行出错：" + err.Error()
+		if len(parts) > 0 {
+			a.status += "（" + strings.Join(parts, "，") + "）"
+		}
+	case err != nil:
+		// 已经改了一部分,日志却没写成:两件事都要说。日志没更新意味着
+		// 下一次「撤销上次」可能对不上,这比"执行出错"更值得用户注意。
+		a.status = strings.Join(parts, "，") + "；日志未能更新：" + err.Error()
+	case len(parts) == 0:
+		a.status = "没有文件需要更名"
+	default:
+		// 一次干净的成功不该带"失败 0"这条尾巴:它读起来像"出了 0 个
+		// 错",而用户扫底栏时只认"失败"两个字——见到就要去找是哪几个
+		// 文件出了问题。没有失败就一个字都不提。
+		a.status = strings.Join(parts, "，")
+		if rep.Renamed > 0 {
+			a.status += "；可用“撤销上次”退回"
+		}
 	}
 	// 改名之后 a.files 里的路径全变了,计划的"文件清单摘要"也要跟着换,
 	// 否则下一帧会把一份刚执行完的计划判成过期。
 	a.bumpFiles()
 	a.storePlan(a.ops, a.snapshotPlan())
+	// 日志刚被重写:缓存的"上次那批"立刻失效。
+	a.journalCacheOK = false
 }
 
 // apply 同步执行一整批,给测试与无窗口路径用。
@@ -4446,6 +4667,7 @@ func (a *app) finishUndo(rep core.UndoReport, err error) {
 	// "执行更名"会被判成"文件变了",撤销完反而不让再执行。
 	a.bumpFiles()
 	a.storePlan(a.ops, a.snapshotPlan())
+	a.journalCacheOK = false
 }
 
 // undo 同步撤销,给测试与无窗口路径用。
@@ -4530,12 +4752,36 @@ func main() {
 	a.restoreSteps()
 	a.syncSeedUI()
 	a.ApplySettings()
+	// 按已保存的外观启动。内容颜色由每帧的 c.SetTheme 决定,但窗口按钮/
+	// 标题栏由系统按"应用外观"画——不告诉它,深色界面右上角就是三个
+	// 黑色字形压在近黑底上(实测 1.25:1)。SetSource 允许在 App.Run 之前
+	// 调用,Run 会把它应用到后端。
+	mygo.Theme.SetSource(themeSource(a.settings.Theme.Mode))
+	// 从命令行带进来的路径(文件夹或任意扩展名文件)直接进第一批。
+	// 两个真实场景:资源管理器里"发送到/打开方式"、以及
+	// `ncreamer-gui.exe D:\TV`。以前 os.Args 完全没读,第二种直接空窗口。
+	if paths := startupPaths(os.Args[1:]); len(paths) > 0 {
+		a.queueDrop(paths...)
+	}
 	// 第二个实例不再静默退出:用户再点一次图标、或者从"打开方式"里选了
 	// 本程序,期望的是"窗口到前面来",而不是双击之后什么也没发生。
 	// 那个实例自己的命令行参数(可能带着文件)由 mygo 经 socket 转给这里,
 	// 走的是下面的 OnOpenFile,所以这里只管把窗口捞出来。
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.bringToFront()
+		// 第二个实例带过来的路径也要进来:用户把文件拖到 exe 图标上时,
+		// 真正启动的是第二个进程,它自己的 os.Args 才是文件列表。
+		if workingDir != "" {
+			for i, p := range args {
+				if p != "" && !filepath.IsAbs(p) && !strings.HasPrefix(p, "-") {
+					args[i] = filepath.Join(workingDir, p)
+				}
+			}
+		}
+		if paths := startupPaths(args); len(paths) > 0 {
+			a.queueDrop(paths...)
+			a.update()
+		}
 	})
 	// 外部文件入口:资源管理器里双击、"打开方式"、把文件拖到图标上,
 	// 以及第二个实例带过来的文件,都从这里进来。
@@ -4566,6 +4812,9 @@ func main() {
 		// 的整个界面,只剩这一圈不是我们画的。具体做法和理由见
 		// syncWindowBorder。这里先设一次(第一帧还没跑),之后每帧对一次。
 		a.syncWindowBorder(a.currentTheme(), a.isDark())
+		// 窗口建好之后立刻把按钮主题落到这个窗口上:SetSource 在 Run 之前
+		// 只是记下来源,标题栏按钮的第一次绘制可能早于第一帧内容。
+		a.win.SetWindowButtonsTheme(themeSource(a.settings.Theme.Mode))
 		// 窗口重新显示/获得焦点时 DWM 会重画那圈边框,补一次。
 		a.win.OnShow(func() { a.syncWindowBorder(a.currentTheme(), a.isDark()) })
 		a.win.OnFocus(func() { a.syncWindowBorder(a.currentTheme(), a.isDark()) })
@@ -4679,6 +4928,35 @@ func (a *app) openExternal(path string) {
 	a.update()
 }
 
+// startupPaths 从命令行参数里挑出真实存在的路径。
+//
+// 支持文件夹与任意扩展名的文件:addPaths 自己会展开文件夹,也会按扩展名
+// 识别类型。跳过 flag(以 "-" 开头)、不存在的东西、以及可执行文件自己
+// (某些启动器会把 exe 路径也塞进参数里)。
+func startupPaths(args []string) []string {
+	exe, _ := os.Executable()
+	absExe := ""
+	if exe != "" {
+		absExe, _ = filepath.Abs(exe)
+	}
+	var out []string
+	for _, arg := range args {
+		arg = strings.TrimSpace(arg)
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if absExe != "" {
+			if abs, err := filepath.Abs(arg); err == nil && strings.EqualFold(abs, absExe) {
+				continue
+			}
+		}
+		if st, err := os.Stat(arg); err == nil && (st.IsDir() || st.Mode().IsRegular()) {
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
 // syncSeedUI mirrors the settings' seed into the dialog widgets.
 func (a *app) syncSeedUI() {
 	s := a.liveSettings()
@@ -4712,7 +4990,10 @@ func (a *app) commitAITimeout() {
 	s := a.liveSettings()
 	buf := strings.TrimSpace(a.aiTimeoutText)
 	if n, err := strconv.Atoi(buf); err == nil && n > 0 {
-		s.AI.Timeout = n
+		// 夹到字段的边界(10–3600),和 intField 的 lo/hi、界面文案同源。
+		// 以前这里只判 >0:输入框写着"范围 10–3600",填 5 却能原样存进
+		// 设置,下一次请求真的只等 5 秒——用户以为界面拦住了他。
+		s.AI.Timeout = clampInt(n, 10, 3600)
 	} else {
 		s.AI.Timeout = 0
 	}
@@ -4724,10 +5005,21 @@ func (a *app) commitAIConcurrency() {
 	dst := a.liveSettings()
 	buf := strings.TrimSpace(a.aiConcurrencyText)
 	if n, err := strconv.Atoi(buf); err == nil && n > 0 {
-		dst.AI.Concurrency = n
+		dst.AI.Concurrency = clampInt(n, 1, 32)
 	} else {
 		dst.AI.Concurrency = 0
 	}
+}
+
+// clampInt 把 n 夹到 [lo, hi]。
+func clampInt(n, lo, hi int) int {
+	if n < lo {
+		return lo
+	}
+	if n > hi {
+		return hi
+	}
+	return n
 }
 
 // commitAIPrompt saves the "默认提示词" buffer, trimmed. 空串即恢复内置默认。

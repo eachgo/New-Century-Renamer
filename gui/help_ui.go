@@ -47,7 +47,10 @@ func (a *app) helpDialog(c *ui.Context) {
 					a.helpOpen = false
 				}
 			})
-			ui.Scroll(c).Grow(1).TrackScroll(&a.helpScroll).Children(func() {
+			// KeepScrollbars:帮助页的变量表比视口长,而滚动条默认只在
+			// 滚动时短暂出现——打开帮助的人看到的是一张"到底了"的图,
+			// 不知道下面还有快捷键和变量表。
+			ui.Scroll(c).Grow(1).TrackScroll(&a.helpScroll).KeepScrollbars(true).Children(func() {
 				ui.Column(c).FillWidth().Gap(10).Children(func() {
 					if a.helpShowFlows {
 						// 两条完整的路,都从起手走到"撤回"再回到"调整步骤"。

@@ -193,19 +193,41 @@ func (a *app) allFlows() []flow {
 
 // saveFlow 把当前步骤存成一条命名流程。同名的直接覆盖——用户点了
 // "保存",期望的是"这个位置就是我现在这样",不是攒出十个同名条目。
-func (a *app) saveFlow(name string) {
+//
+// 内置预设的名字不许占用:预设每次从 intents 现算,用户流程却存在
+// 设置文件里。同名之后列表上会出现两条一模一样的「歌手 - 歌名」,
+// 一条删不掉、一条删得掉,而用户没有任何办法分辨。宁可当场拒绝。
+//
+// 只改内存,不写盘:调用方负责落盘并在失败时回滚(见 flowDialog)。
+func (a *app) saveFlow(name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" || len(a.steps) == 0 {
-		return
+		return false
+	}
+	if a.isBuiltinFlowName(name) {
+		a.status = fmt.Sprintf("「%s」是内置预设的名字，换一个名字再存", name)
+		return false
 	}
 	f := flowFromRules(name, a.steps)
 	for i := range a.settings.Flows {
 		if a.settings.Flows[i].Name == name {
 			a.settings.Flows[i] = f
-			return
+			return true
 		}
 	}
 	a.settings.Flows = append(a.settings.Flows, f)
+	return true
+}
+
+// isBuiltinFlowName reports whether name is one of the presets that are
+// rebuilt from intents on every launch.
+func (a *app) isBuiltinFlowName(name string) bool {
+	for _, in := range intents {
+		if in.label == name {
+			return true
+		}
+	}
+	return false
 }
 
 // deleteFlow 删一条用户流程。内置的不在这里(它们不在 settings 里)。
@@ -259,6 +281,9 @@ func (a *app) applyFlow(f flow, replace bool) {
 		a.stepSel = len(a.steps)
 		a.steps = append(a.steps, steps...)
 	}
+	// 步骤整批换掉了,旧的多选集合指向的 uid 已经不存在。留着它会让
+	// "已选 3 步"一直挂着,而列表里一条勾都没有。
+	a.chosen.Clear()
 	a.stepScrollTo = a.stepSel
 	a.revealLeft = 8
 	a.flowOpen = false
@@ -272,11 +297,27 @@ func (a *app) undoFlowReplace() {
 	}
 	a.steps = append([]guiRule(nil), a.recoveredSteps...)
 	a.stepSel = 0
+	a.chosen.Clear()
 	a.stepScrollTo = 0
 	a.status = fmt.Sprintf("已放回原来的 %d 步", len(a.recoveredSteps))
 	a.recoveredSteps = nil
 	a.recoveredAt = time.Time{}
 	a.update()
+}
+
+// armDeleteFlow 是自定义流程删除的两步确认。
+//
+// 单步删除有撤回栈,流程删除却没有:一条用户存了半天的流程,点错一下
+// 就没了,而对话框里那颗「删除」和旁边的卡片只隔 8 DIP。和清空列表
+// 同一条纪律——会真的丢东西的动作,先挂确认态。
+func (a *app) armDeleteFlow(name string) {
+	a.confirmDeleteFlow = name
+	a.confirmAt = time.Now()
+	go func() {
+		time.Sleep(3*time.Second + 100*time.Millisecond)
+		// 只排重画:过期与否由那一帧的 confirmStale 在 UI 线程上判断。
+		a.update()
+	}()
 }
 
 // flowReplaceExpired 表示"已替换"那条撤回条该收起了(和删单步同一个时限)。
@@ -334,7 +375,9 @@ func (a *app) flowDialog(c *ui.Context) {
 					})
 				}
 			}
-			ui.Scroll(c).Grow(1).TrackScroll(&a.flowScroll).Children(func() {
+			// 流程多起来(内置预设 + 用户存的)会超出一屏,滚动条常显,
+			// 否则"还有别的流程"这件事没有任何提示。
+			ui.Scroll(c).Grow(1).TrackScroll(&a.flowScroll).KeepScrollbars(true).Children(func() {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					// 当前步骤能存成流程:这才是"用户可保存"的部分。
 					if len(a.steps) > 0 {
@@ -343,14 +386,20 @@ func (a *app) flowDialog(c *ui.Context) {
 							ui.Text(c, "把现在的步骤存成流程").FontSize(12).Bold().TextColor(t.Accent)
 							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 								ui.TextInput(c, &a.flowName).Placeholder("给这条流程起个名字").
-									Grow(1).Radius(6)
+									Grow(1).Radius(6).Label("流程名称")
 								if softButton(c, "保存", strings.TrimSpace(a.flowName) != "").Clicked() {
-									a.saveFlow(a.flowName)
-									a.flowName = ""
-									if err := SaveSettings(a.settings); err != nil {
-										a.status = err.Error()
-									} else {
-										a.status = "流程已保存"
+									// 先记住旧列表:写盘失败时必须把内存改回去,
+									// 否则界面显示"已保存"、磁盘上却没有,下次
+									// 启动这条流程就凭空消失。
+									prev := append([]flow(nil), a.settings.Flows...)
+									if a.saveFlow(a.flowName) {
+										if err := SaveSettings(a.settings); err != nil {
+											a.settings.Flows = prev
+											a.status = "流程没能存下来：" + err.Error()
+										} else {
+											a.flowName = ""
+											a.status = "流程已保存"
+										}
 									}
 								}
 							})
@@ -361,45 +410,65 @@ func (a *app) flowDialog(c *ui.Context) {
 						prose(c, "还没有流程。排好步骤之后，上面那个框可以把它存下来。")
 						return
 					}
+					// 删除确认挂太久就当用户改主意了。
+					if a.confirmDeleteFlow != "" && a.confirmStale() {
+						a.confirmDeleteFlow = ""
+					}
 					for _, f := range rows {
 						// 和空态那四张预设卡同一个处方:抬高一层的底、不带
 						// 按钮式描边,读成"一块瓦片"而不是"一颗大按钮"。
 						// 弹窗里的底就是 Surface,所以这里比底再亮一档
 						// (cardBgFor)——卡片不能和它坐的底同色。
 						ground := a.currentTheme().cardBgFor(a.isDark())
-						row := ui.Column(c).FillWidth().Gap(4).Padding(8, 12).Radius(10).
-							Background(ground).Border(1, cardBorder(t))
-						if row.Hovered() {
-							row = row.Border(1, cardBorderHover(t))
-						}
-						// 删除按钮必须留在行内右侧,不能挂到行外:挂在行外会
-						// 变成一整条独立横幅,读起来像"这张卡片下面还有一张
-						// 卡片",而它其实只是这一行的次要动作。
-						del := false
+						row := ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center)
 						row.Children(func() {
-							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, f.Name).FontSize(14).TextColor(t.Text).Grow(1).
-									SingleLine().Ellipsis("…")
-								if f.Builtin {
-									ui.Text(c, "预设").FontSize(12).TextColor(t.TextMuted).Shrink(0)
-								} else if dangerButton(c, "删除", true).Radius(6).Shrink(0).Clicked() {
-									// 内置的删了下次还会回来,所以它们没有这个按钮。
-									del = true
-								}
-							})
-							ui.Text(c, flowSummary(f)).FontSize(12).TextColor(t.TextMuted).
-								SingleLine().Ellipsis("…")
-						})
-						if del {
-							a.deleteFlow(f.Name)
-							if err := SaveSettings(a.settings); err != nil {
-								a.status = err.Error()
+							// 主卡片是**一颗**按钮,删除是它旁边的一颗独立按钮。
+							//
+							// 以前整张卡是 Column,里面再放一个 dangerButton:外层
+							// 不可聚焦、不可回车,真机 UIA 树里四张预设全是静态
+							// 「文本」,键盘用户按 Tab 根本进不去;而把按钮套按钮
+							// 又会让外层被判成叶子 RoleButton,读屏只剩一个名字。
+							card := ui.ButtonBase(c).Grow(1).Gap(4).Padding(8, 12).Radius(10).
+								Background(ground).Border(1, cardBorder(t))
+							if card.Hovered() {
+								card = card.Border(1, cardBorderHover(t))
 							}
-							return
-						}
-						if row.Clicked() {
-							a.applyFlow(f, true)
-						}
+							// 卡片里有两段文字,默认可访问名只取第一段;把两段
+							// 一起写进 Label,读屏念的是"歌手 - 歌名：查找替换 → …"。
+							card.Label(f.Name + "：" + flowSummary(f))
+							card.Children(func() {
+								ui.Text(c, f.Name).FontSize(14).TextColor(t.Text).FillWidth().
+									SingleLine().Ellipsis("…")
+								ui.Text(c, flowSummary(f)).FontSize(12).TextColor(t.TextMuted).
+									FillWidth().SingleLine().Ellipsis("…")
+							})
+							if card.Clicked() {
+								a.applyFlow(f, true)
+							}
+							// 删除是卡片的兄弟,不是子节点。预设没有删除按钮
+							// (删了下次还会回来,所以根本不该有这条路)。
+							if f.Builtin {
+								ui.Text(c, "预设").FontSize(12).TextColor(t.TextMuted).Shrink(0)
+							} else if a.confirmDeleteFlow == f.Name && !a.confirmStale() {
+								confirm := ui.ButtonBase(c).Radius(6).Padding(8, 12).Shrink(0).
+									Background(t.Danger).TextColor(ui.RGB(255, 255, 255))
+								confirm.Label("确认删除流程 " + f.Name)
+								confirm.Children(func() { ui.Text(c, "确认删除?").SingleLine() })
+								if confirm.Clicked() {
+									prev := append([]flow(nil), a.settings.Flows...)
+									a.confirmDeleteFlow = ""
+									a.deleteFlow(f.Name)
+									if err := SaveSettings(a.settings); err != nil {
+										a.settings.Flows = prev
+										a.status = "流程没能删掉：" + err.Error()
+									} else {
+										a.status = "已删除流程「" + f.Name + "」"
+									}
+								}
+							} else if dangerButton(c, "删除", true).Radius(6).Shrink(0).Clicked() {
+								a.armDeleteFlow(f.Name)
+							}
+						})
 					}
 				})
 			})

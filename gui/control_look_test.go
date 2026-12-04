@@ -298,7 +298,9 @@ func TestBordersSayClickableOrNot(t *testing.T) {
 				{"添加文件…", true, false},
 				{"导出清单…", false, false},
 				{"导入清单…", true, false},
-				{"添加文件夹…", true, true},
+				// 文件栏顶上常驻的「添加文件夹…」是淡底动作,没有主题色
+				// 边框;空态拖放区里那颗带框的按钮在它下面。
+				{"添加文件夹…", true, false},
 				{"清空列表", false, true},
 				{"撤销上次", false, false},
 				{"执行更名", false, false},
@@ -322,10 +324,11 @@ func TestBordersSayClickableOrNot(t *testing.T) {
 		{
 			// 有文件但一步没排:「清空列表」和三个淡底按钮能点,执行更名仍不能
 			// ——没有步骤就没有任何名字会变,hasChanges() 是 false。
-			// 这里没有「添加文件夹…」:它只在空态的拖放区里,清单有文件后就没了。
+			// 「添加文件夹…」现在常驻文件栏,有文件之后也不会消失。
 			name: "有文件无步骤", files: true,
 			want: []probe{
 				{"添加文件…", true, false},
+				{"添加文件夹…", true, false},
 				{"导出清单…", true, false},
 				{"导入清单…", true, false},
 				{"清空列表", true, true},

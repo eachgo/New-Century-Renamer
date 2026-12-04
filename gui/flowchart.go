@@ -173,7 +173,10 @@ func drawLanes(p *ui.Painter, r ui.Rect, t *ui.Theme, lanes [][]string) {
 			fill, stroke, fg := boxFill, boxStroke, t.Text
 			switch {
 			case i == 0:
-				fill, stroke, fg = startFill, t.Accent.Alpha(0.55), t.Accent
+				// 首格是"起点",底色是主色 12% 的淡层:字不能直接用 Accent
+				// (浅色下与淡底只有 3.5:1,橙系更是 2.35:1)。accentInk 是
+				// 同色相、按明暗各取一档的墨色/亮色,实测 ≥4.5:1。
+				fill, stroke, fg = startFill, t.Accent.Alpha(0.55), accentInk(t)
 			case label == "执行更名":
 				fill, stroke, fg = t.Accent, t.Accent, t.AccentText
 			case label == "撤回":

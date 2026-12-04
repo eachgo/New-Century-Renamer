@@ -110,13 +110,14 @@ func TestCatalogGroupHeaderAlignsWithItems(t *testing.T) {
 	if d := head.X - btnX; d > 0.5 || d < -0.5 {
 		t.Errorf("组标题文本 x=%.2f,按钮 x=%.2f,差 %.2f DIP——它又被居中了吧", head.X, btnX, d)
 	}
-	// 条目文字比按钮多一个图标宽度(14),这是设计上的缩进层级。
+	// 条目文字比按钮多一个图标宽(14)加一道 6 DIP 的间距:图标和中文
+	// 以前是 0 间距贴在一起,读起来像「Y筛选文件」,现在 Gap(6) 撑开。
 	item, ok := tt.Find("查找替换")
 	if !ok {
 		t.Fatal("找不到条目「查找替换」")
 	}
-	if d := item.X - btnX; d < 10 || d > 18 {
-		t.Errorf("条目文字 x=%.2f 相对按钮 x=%.2f 偏了 %.2f DIP(应约一个图标宽 14)", item.X, btnX, d)
+	if d := item.X - btnX; d < 14 || d > 22 {
+		t.Errorf("条目文字 x=%.2f 相对按钮 x=%.2f 偏了 %.2f DIP(应约图标 14 + 间距 6)", item.X, btnX, d)
 	}
 }
 
