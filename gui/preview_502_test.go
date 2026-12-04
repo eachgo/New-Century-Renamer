@@ -59,13 +59,10 @@ func TestPreviewAsync502ClearsBusy(t *testing.T) {
 	}
 
 	// Wait for the failing call to settle.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !a.busyAI && atomic.LoadInt32(&hits) >= 1 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	// 复位是在 UI 线程上做的(后台只把结果投回队列),所以这里必须泵帧。
+	pumpUntil(tt, 5*time.Second, func() bool {
+		return !a.busyAI && atomic.LoadInt32(&hits) >= 1
+	})
 	if atomic.LoadInt32(&hits) == 0 {
 		t.Fatal("模型未被调用")
 	}
