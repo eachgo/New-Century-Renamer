@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -345,12 +346,16 @@ func applyRule(ctx *Ctx, dir, name string, rule Rule) (string, error) {
 func preflight(plan []RenameOp) {
 	type target struct{ count, first int }
 	targets := map[[2]string]target{}
+	// 本批会腾出来的旧名字。目标恰好是其中之一时,冲突来自批内顺序,
+	// 不是磁盘上真的有个外部同名文件。
+	vacated := map[[2]string]bool{}
 	for i := range plan {
 		op := &plan[i]
 		if op.Err != nil || op.OldName == op.NewName {
 			continue
 		}
-		k := [2]string{op.Dir, op.NewName}
+		vacated[targetKey(op.Dir, op.OldName)] = true
+		k := targetKey(op.Dir, op.NewName)
 		t := targets[k]
 		if t.count == 0 {
 			t.first = i
@@ -363,7 +368,7 @@ func preflight(plan []RenameOp) {
 		if op.Err != nil || op.OldName == op.NewName {
 			continue
 		}
-		k := [2]string{op.Dir, op.NewName}
+		k := targetKey(op.Dir, op.NewName)
 		if targets[k].count > 1 {
 			op.Err = fmt.Errorf("新名字与其他 %d 个文件相同，批量执行会互相覆盖", targets[k].count-1)
 			op.ErrText = op.Err.Error()
@@ -375,7 +380,13 @@ func preflight(plan []RenameOp) {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(op.Dir, op.NewName)); err == nil {
-			op.Err = fmt.Errorf("目标已存在同名文件")
+			if vacated[targetKey(op.Dir, op.NewName)] {
+				// a→b、b→c 这种链:a→b 会看到 b 还在,但那正是本批另一条
+				// 要腾出来的名字。报"目标已存在"会让人以为外面有同名文件。
+				op.Err = fmt.Errorf("批内顺序冲突：%s 是本批另一条待更名文件的原名，请分批执行或调整步骤顺序", op.NewName)
+			} else {
+				op.Err = fmt.Errorf("目标已存在同名文件")
+			}
 			op.ErrText = op.Err.Error()
 		}
 	}
@@ -391,8 +402,66 @@ func preflight(plan []RenameOp) {
 		if msg := CheckName(op.NewName); msg != "" {
 			op.Err = errors.New(msg)
 			op.ErrText = msg
+			continue
+		}
+		if msg := fullPathError(op.Dir, op.NewName); msg != "" {
+			op.Err = errors.New(msg)
+			op.ErrText = msg
 		}
 	}
+}
+
+// targetKey is how preflight decides two planned paths are "the same file".
+// Windows and macOS fold letter case, so one.txt→Same.txt and two.txt→same.txt
+// land on one file there: comparing the raw strings marked both rows green and
+// only apply noticed the collision. Case-only renames of a file onto itself are
+// still allowed — samePathAsSource runs before the existence check.
+func targetKey(dir, name string) [2]string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return [2]string{strings.ToLower(dir), strings.ToLower(name)}
+	}
+	return [2]string{dir, name}
+}
+
+// fullPathError reports why dir/name cannot be used as a path, or "".
+//
+// 单个名字合法不代表能落地:目录本身可能就有 300 个字符。Windows 的经典
+// MAX_PATH 是 260 个字符(含结尾 NUL),没启用长路径支持时超出的改名要到
+// os.Rename 才失败——预览全绿、执行才炸。这里提前拦下,并说清是"目录太深"
+// 而不是名字非法。
+func fullPathError(dir, name string) string {
+	p := filepath.Join(dir, name)
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if runtime.GOOS == "windows" {
+		if n := utf16Units(p); n > 259 {
+			return fmt.Sprintf("整条路径太长（%d 个字符，Windows 经典上限 259）：请缩短目录层级，或启用系统长路径支持后再试", n)
+		}
+		return ""
+	}
+	limit := 4096
+	if runtime.GOOS == "darwin" {
+		limit = 1024 // macOS 的 PATH_MAX,比 Linux 小得多
+	}
+	if len(p) > limit {
+		return fmt.Sprintf("整条路径太长（%d 字节，超过文件系统上限 %d）", len(p), limit)
+	}
+	return ""
+}
+
+// utf16Units counts UTF-16 code units, the unit Windows' path limit uses.
+// 一个 BMP 之外的字符(emoji、部分生僻字)占两个单元,按 rune 数会低估。
+func utf16Units(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 func analyze(rules []Rule, _ string) (needsMeta, needsAI bool) {
