@@ -712,16 +712,21 @@ func TestApplyPlanStoresAbsoluteDirs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sub, "a.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// 这里要的是"从当前目录出发的相对路径"。以前用 filepath.Rel(cwd, sub)
+	// 去现造一个:本机仓库和 t.TempDir() 都在 C: 时成立,而 CI 的
+	// windows-latest 仓库在 D:、临时目录在 C:——跨盘符没有相对路径,
+	// Rel 直接报 "can't make ... relative to ..."。切到 base 再传 "sub"
+	// 才是这条测试真正想模拟的形态,也不依赖两个目录同盘。
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rel, err := filepath.Rel(cwd, sub)
-	if err != nil {
+	if err := os.Chdir(base); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { os.Chdir(cwd) })
 	journal := filepath.Join(base, "j.json")
-	plan := []RenameOp{{Dir: rel, OldName: "a.txt", NewName: "b.txt"}}
+	plan := []RenameOp{{Dir: "sub", OldName: "a.txt", NewName: "b.txt"}}
 	if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -761,6 +766,9 @@ func TestUndoRestoresOriginalDirAfterChdir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 中途 t.Fatal 也不能把进程的工作目录留在临时目录里:同包后面的
+	// 测试会继承它。
+	t.Cleanup(func() { os.Chdir(oldwd) })
 	if err := os.Chdir(workA); err != nil {
 		t.Fatal(err)
 	}
