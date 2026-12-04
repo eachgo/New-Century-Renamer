@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -105,7 +106,7 @@ func (a *app) splitPanesInset(c *ui.Context, size *float32, pad, availW float32,
 // "拖到一半崩了"留下半截宽度。
 func (a *app) persistSplit() {
 	a.settings.SplitL, a.settings.SplitM = a.splitL, a.splitM
-	_ = SaveSettings(a.settings)
+	a.noteSaveError("分栏宽度", SaveSettings(a.settings))
 }
 
 // persistSteps 把中栏排着的步骤写回设置文件。
@@ -119,7 +120,11 @@ func (a *app) persistSplit() {
 // 的流程完全一致,读回来走同一条 rules() 还原路径。
 func (a *app) persistSteps() {
 	a.settings.Steps = flowFromRules("", a.steps).Steps
-	_ = SaveSettings(a.settings)
+	// 退出时调用:这时底栏已经没人看了,但至少留下一条日志——
+	// 下次启动步骤没回来时,能查到是写盘失败而不是"程序没保存"。
+	if err := SaveSettings(a.settings); err != nil {
+		log.Printf("ncreamer：保存步骤失败：%v", err)
+	}
 }
 
 // restoreSteps 把上次退出时的步骤装回来。
@@ -186,4 +191,22 @@ func clampPane(v, lo, hi float32) float32 {
 		return hi
 	}
 	return v
+}
+
+// defaultSplitM 是中栏第一次打开时的宽度。
+//
+// 固定 330 在 1280 下勉强够用,在 2K/超宽窗口里就不成比例了:窗口拉宽到
+// 2300,左栏 220、中栏 330,右栏吃掉一千多,而中栏的参数胶囊明明可以更宽,
+// 却仍然按 330 算可用宽度提前省略——用户看到的是"右边一大片空白,字却
+// 被截了"。让中栏按窗口宽度的 32% 取,夹在 [330, 560]:窄窗口保持原样,
+// 宽窗口给它该有的余量。用户拖过分隔线之后以设置里的值为准。
+func defaultSplitM(winW float32) float32 {
+	m := winW * 0.32
+	if m < 330 {
+		return 330
+	}
+	if m > 560 {
+		return 560
+	}
+	return m
 }

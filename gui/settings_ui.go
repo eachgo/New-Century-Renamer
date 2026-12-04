@@ -98,7 +98,10 @@ func (a *app) settingsDialog(c *ui.Context) {
 		// (e.g. the prompt TextArea) instead of floating it to the middle.
 		row := func(label string, ctl func()) {
 			ui.Row(c).Gap(12).AlignItems(ui.Start).Children(func() {
-				ui.Text(c, label).Width(labelW).Padding(0, 8)
+				// FontSize(12) 必须显式写:默认是 14px,「默认提示词」在
+				// 14px 下量出来 70 DIP,而标签列只剩 84-16=68,于是它折成
+				// 两行、「词」孤零零挂在第二行。12px 下同一串只有 60。
+				ui.Text(c, label).FontSize(12).Width(labelW).Padding(0, 8)
 				ctl()
 			})
 		}
@@ -127,17 +130,22 @@ func (a *app) settingsDialog(c *ui.Context) {
 							ui.Column(c).Grow(1).FillHeight().Gap(12).Children(func() {
 								card("AI 接口（OpenAI 兼容）", func() {
 									row("接口地址", func() {
-										ui.TextInput(c, &a.settingsDraft.AI.Base).Placeholder(core.DefaultAIBase + "（留空用这个）").Fill()
+										ui.TextInput(c, &a.settingsDraft.AI.Base).Placeholder(core.DefaultAIBase + "（留空用这个）").Fill().
+											Label("接口地址")
 									})
 									row("模型", func() {
-										ui.TextInput(c, &a.settingsDraft.AI.Model).Placeholder(core.DefaultAIModel + "（留空用这个）").Fill()
+										ui.TextInput(c, &a.settingsDraft.AI.Model).Placeholder(core.DefaultAIModel + "（留空用这个）").Fill().
+											Label("模型")
 									})
 									row("API Key", func() {
 										ui.Row(c).Gap(8).Children(func() {
 											// 掩码默认开着:设置面板经常被人从背后看到,而 key 是这里唯一
 											// 不能给旁人看的东西。要看原文得主动点「显示」。
+											// 占位符只说"还有哪条路":整句 "sk-…（留空用环境变量
+											// NCREAMER_AI_KEY）" 在半栏宽度里被截成 "…NCREAME",用户
+											// 永远看不到完整的变量名,等于没写。
 											in := ui.TextInput(c, &a.settingsDraft.AI.Key).
-												Placeholder("sk-…（留空用环境变量 NCREAMER_AI_KEY）").Grow(1).Label("API Key")
+												Placeholder("或环境变量 NCREAMER_AI_KEY").Grow(1).Label("API Key")
 											if !a.keyShown {
 												in.Password()
 											}
@@ -153,19 +161,23 @@ func (a *app) settingsDialog(c *ui.Context) {
 									row("等待秒数", func() {
 										ui.Row(c).Gap(10).Children(func() {
 											intField(c, "等待秒数", &a.aiTimeoutText, 10, 3600, core.DefaultAITimeoutSeconds, 150)
-											proseIn(c, fmt.Sprintf("秒，留空用默认 %d", core.DefaultAITimeoutSeconds), t.TextMuted).Grow(1)
+											// 范围必须和 intField 的边界、commit 时的夹紧同源:
+											// 只写"留空用默认"时,填 5 既不报错也不走默认,
+											// 悄悄存进一个 UI 从未承诺过的秒数。
+											proseIn(c, fmt.Sprintf("秒，10–3600；留空用默认 %d", core.DefaultAITimeoutSeconds), t.TextMuted).Grow(1)
 										})
 									})
 									row("并发路数", func() {
 										ui.Row(c).Gap(10).Children(func() {
 											intField(c, "并发路数", &a.aiConcurrencyText, 1, 32, core.DefaultAIConcurrency, 150)
-											proseIn(c, fmt.Sprintf("路，留空用默认 %d；云端 API 常限流，填 1 稳妥", core.DefaultAIConcurrency), t.TextMuted).Grow(1)
+											proseIn(c, fmt.Sprintf("路，1–32；留空用默认 %d；云端 API 常限流，填 1 稳妥", core.DefaultAIConcurrency), t.TextMuted).Grow(1)
 										})
 									})
 									row("默认提示词", func() {
 										ui.Column(c).Gap(4).Fill().Children(func() {
 											ui.TextArea(c, &a.aiPromptText).Lines(2, 4).Fill().
-												Placeholder("留空用内置默认：根据文件内容起一个简短的名字")
+												Placeholder("留空用内置默认：根据文件内容起一个简短的名字").
+												Label("默认提示词")
 											prose(c, "新建「AI 按内容命名」步骤时用它；只写要求，不必重复\"只输出文件名\"这类约束（程序会自动带上）。")
 										})
 									})
@@ -174,16 +186,20 @@ func (a *app) settingsDialog(c *ui.Context) {
 							ui.Column(c).Grow(1).FillHeight().Gap(12).Children(func() {
 								card("文件", func() {
 									row("操作日志", func() {
-										ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(defaultJournalPath()).Fill()
+										// 完整路径通常比这一行宽,输入框里只看得到开头;
+										// Tooltip 给出完整值,不必把光标拖到末尾去读。
+										ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(defaultJournalPath()).Fill().
+											Label("操作日志路径").Tooltip(defaultJournalPath())
 									})
 								})
 								card("主题", func() {
 									row("外观模式", func() {
-										ui.Select(c, &a.settingsDraft.Theme.Mode, []string{"跟随系统", "浅色", "深色"}).Width(160)
+										ui.Select(c, &a.settingsDraft.Theme.Mode, []string{"跟随系统", "浅色", "深色"}).Width(160).
+											Label("外观模式")
 									})
 									row("主色来源", func() {
 										ui.Row(c).Gap(8).Children(func() {
-											ui.Switch(c, &a.seedFollow)
+											ui.Switch(c, &a.seedFollow).Label("跟随系统强调色")
 											ui.Text(c, "跟随系统强调色").TextColor(t.TextMuted)
 										})
 									})
@@ -205,7 +221,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 									})
 									if a.pickOpen && !a.seedFollow {
 										ui.Row(c).Children(func() {
-											ui.ColorPicker(c, &a.seedPick)
+											ui.ColorPicker(c, &a.seedPick).Label("主色")
 										})
 									}
 									row("配色预览", func() {
@@ -228,7 +244,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 									})
 								})
 								card("设置文件", func() {
-									prose(c, "设置保存在程序目录 "+settingsFile+"，可导出后在其他机器导入。")
+									prose(c, "设置保存在 "+settingsPath()+"，可导出后在其他机器导入。")
 									ui.Row(c).Gap(8).Children(func() {
 										if softButton(c, "导出设置…", true).Radius(6).Clicked() {
 											a.startExportSettings()
@@ -253,7 +269,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 									// 掩码默认开着:设置面板经常被人从背后看到,而 key 是这里唯一
 									// 不能给旁人看的东西。要看原文得主动点「显示」。
 									in := ui.TextInput(c, &a.settingsDraft.AI.Key).
-										Placeholder("sk-…（留空用环境变量 NCREAMER_AI_KEY）").Grow(1).Label("API Key")
+										Placeholder("或环境变量 NCREAMER_AI_KEY").Grow(1).Label("API Key")
 									if !a.keyShown {
 										in.Password()
 									}
@@ -269,35 +285,38 @@ func (a *app) settingsDialog(c *ui.Context) {
 							row("等待秒数", func() {
 								ui.Row(c).Gap(10).Children(func() {
 									intField(c, "等待秒数", &a.aiTimeoutText, 10, 3600, core.DefaultAITimeoutSeconds, 150)
-									proseIn(c, fmt.Sprintf("秒，留空用默认 %d", core.DefaultAITimeoutSeconds), t.TextMuted).Grow(1)
+									proseIn(c, fmt.Sprintf("秒，10–3600；留空用默认 %d", core.DefaultAITimeoutSeconds), t.TextMuted).Grow(1)
 								})
 							})
 							row("并发路数", func() {
 								ui.Row(c).Gap(10).Children(func() {
 									intField(c, "并发路数", &a.aiConcurrencyText, 1, 32, core.DefaultAIConcurrency, 150)
-									proseIn(c, fmt.Sprintf("路，留空用默认 %d；云端 API 常限流，填 1 稳妥", core.DefaultAIConcurrency), t.TextMuted).Grow(1)
+									proseIn(c, fmt.Sprintf("路，1–32；留空用默认 %d；云端 API 常限流，填 1 稳妥", core.DefaultAIConcurrency), t.TextMuted).Grow(1)
 								})
 							})
 							row("默认提示词", func() {
 								ui.Column(c).Gap(4).Fill().Children(func() {
 									ui.TextArea(c, &a.aiPromptText).Lines(2, 4).Fill().
-										Placeholder("留空用内置默认：根据文件内容起一个简短的名字")
+										Placeholder("留空用内置默认：根据文件内容起一个简短的名字").
+										Label("默认提示词")
 									prose(c, "新建「AI 按内容命名」步骤时用它；只写要求，不必重复\"只输出文件名\"这类约束（程序会自动带上）。")
 								})
 							})
 						})
 						card("文件", func() {
 							row("操作日志", func() {
-								ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(defaultJournalPath()).Fill()
+								ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(defaultJournalPath()).Fill().
+									Label("操作日志路径").Tooltip(defaultJournalPath())
 							})
 						})
 						card("主题", func() {
 							row("外观模式", func() {
-								ui.Select(c, &a.settingsDraft.Theme.Mode, []string{"跟随系统", "浅色", "深色"}).Width(160)
+								ui.Select(c, &a.settingsDraft.Theme.Mode, []string{"跟随系统", "浅色", "深色"}).Width(160).
+									Label("外观模式")
 							})
 							row("主色来源", func() {
 								ui.Row(c).Gap(8).Children(func() {
-									ui.Switch(c, &a.seedFollow)
+									ui.Switch(c, &a.seedFollow).Label("跟随系统强调色")
 									ui.Text(c, "跟随系统强调色").TextColor(t.TextMuted)
 								})
 							})
@@ -319,7 +338,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 							})
 							if a.pickOpen && !a.seedFollow {
 								ui.Row(c).Children(func() {
-									ui.ColorPicker(c, &a.seedPick)
+									ui.ColorPicker(c, &a.seedPick).Label("主色")
 								})
 							}
 							row("配色预览", func() {
@@ -342,7 +361,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 							})
 						})
 						card("设置文件", func() {
-							prose(c, "设置保存在程序目录 "+settingsFile+"，可导出后在其他机器导入。")
+							prose(c, "设置保存在 "+settingsPath()+"，可导出后在其他机器导入。")
 							ui.Row(c).Gap(8).Children(func() {
 								if softButton(c, "导出设置…", true).Radius(6).Clicked() {
 									a.startExportSettings()
@@ -427,7 +446,12 @@ func (a *app) startExportSettings() {
 
 func (a *app) finishExportSettings(out string, err error) {
 	a.busy = false
-	if err != nil || out == "" {
+	if err != nil {
+		a.status = "导出设置失败：" + err.Error()
+		a.update()
+		return
+	}
+	if out == "" {
 		a.update()
 		return
 	}
@@ -466,7 +490,12 @@ func (a *app) startImportSettings() {
 
 func (a *app) finishImportSettings(paths []string, err error) {
 	a.busy = false
-	if err != nil || len(paths) == 0 {
+	if err != nil {
+		a.status = "导入设置失败：" + err.Error()
+		a.update()
+		return
+	}
+	if len(paths) == 0 {
 		a.update()
 		return
 	}
@@ -497,7 +526,8 @@ func backupAndWriteSettings(s Settings) (msg string, ok bool) {
 			return "导入已取消：备份原设置失败（" + err.Error() + "）", false
 		}
 	}
-	if err := os.WriteFile(dst, mustJSON(s), 0o644); err != nil {
+	// 原子写:导入是整个设置文件的替换,写到一半崩掉就只剩半份 JSON。
+	if err := writeFileAtomic(dst, mustJSON(s)); err != nil {
 		return "设置已生效，但写盘失败：" + err.Error(), true
 	}
 	return "设置已导入并保存（原设置备份为 " + filepath.Base(dst) + ".bak）", true
