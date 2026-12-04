@@ -83,6 +83,8 @@ func TestBannerUndoAlsoNeedsConfirm(t *testing.T) {
 	a.appliedAt = time.Now() // 横幅只在"刚才这一批"有时间时出现
 
 	tt := ui.NewTester(a.view, 1280, 720)
+	// 回滚在后台跑:用例结束前等它收尾,免得和 t.TempDir() 的清理撞车。
+	settle(t, a, tt)
 	for i := 0; i < 4; i++ {
 		tt.Frame()
 	}

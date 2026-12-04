@@ -55,6 +55,8 @@ func TestUndoNeedsConfirm(t *testing.T) {
 	}
 
 	tt := ui.NewTester(a.view, 1280, 720)
+	// 确认之后回滚在后台跑:等它收尾再让 t.TempDir() 被删。
+	settle(t, a, tt)
 	for i := 0; i < 4; i++ {
 		tt.Frame()
 	}

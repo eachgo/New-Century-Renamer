@@ -121,6 +121,9 @@ func TestApplyNeedsSecondClick(t *testing.T) {
 		files: []fileInfo{statFile(p)}, steps: []guiRule{d}}
 	a.settings.Journal = filepath.Join(dir, "journal.json")
 	tt := ui.NewTester(a.view, 1280, 720)
+	// 确认之后真改磁盘的是后台 goroutine:用例必须等它收尾,否则
+	// t.TempDir() 的清理会撞上还在写日志的那只手。
+	settle(t, a, tt)
 	for i := 0; i < 4; i++ {
 		tt.Frame()
 	}

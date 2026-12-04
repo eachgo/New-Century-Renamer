@@ -741,9 +741,24 @@ func TestApplyPlanStoresAbsoluteDirs(t *testing.T) {
 	if len(jf.Renames) != 1 || !filepath.IsAbs(jf.Renames[0].Dir) {
 		t.Fatalf("日志里的 dir 不是绝对路径: %+v", jf.Renames)
 	}
-	if filepath.Clean(jf.Renames[0].Dir) != filepath.Clean(sub) {
-		t.Fatalf("日志 dir = %q, 应为 %q", jf.Renames[0].Dir, sub)
+	// 比之前先解成真实路径:macOS 的 t.TempDir() 是 /var/folders/…,
+	// 而 /var 是指向 /private/var 的符号链接——os.Chdir 之后 filepath.Abs
+	// 走 os.Getwd 拿到的是 /private/var/…,和 sub 的字面值不同,但指的
+	// 是同一个目录。三平台都要能过。
+	got, want := realPath(t, jf.Renames[0].Dir), realPath(t, sub)
+	if filepath.Clean(got) != filepath.Clean(want) {
+		t.Fatalf("日志 dir = %q, 应为 %q", got, want)
 	}
+}
+
+// realPath 把路径解成"同一目录只有一个写法":macOS 的 /var → /private/var
+// 这类符号链接不解析的话,两条指向同一处的路径会被判成不同。
+func realPath(t *testing.T, p string) string {
+	t.Helper()
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return p
 }
 
 // 完整的回归:在 A 里用相对路径改名,到 B 里撤销,必须还原 A 的文件,
