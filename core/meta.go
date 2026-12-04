@@ -385,12 +385,28 @@ func (r *leReader) str(n int) string {
 }
 
 // headBytes reads at most the first n bytes of a file.
+//
+// 缓冲按"文件实际大小"分配,不按调用方的上限:mkv 的上限是 4 MiB、mp3 是
+// 512 KiB,而一个 8 KB 的条目也照上限 make 的话,加入一个几百个文件的目录
+// 就是几百 MB 的瞬时分配(GC 压力、低内存机器直接卡死),读出来的却只有
+// 8 KB。Stat 失败不当作错误:退回按上限分配,让随后的读取去暴露真正的问题。
 func headBytes(path string, n int) []byte {
+	if n <= 0 {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err == nil {
+		if st.Size() <= 0 {
+			return nil
+		}
+		if st.Size() < int64(n) {
+			n = int(st.Size())
+		}
+	}
 	b := make([]byte, n)
 	m, _ := io.ReadFull(f, b)
 	return b[:m]
