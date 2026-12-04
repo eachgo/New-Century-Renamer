@@ -33,6 +33,11 @@ type journalFile struct {
 // last fingerprintWindow bytes beyond that: a batch renamer must not read a
 // 4 GB video twice per file, and a replaced file that matches size, mtime and
 // both ends is not a realistic accident.
+//
+// 符号链接:os.Stat 与 os.Open 都跟随链接,所以这里记录的是"链接指向的
+// 内容"。撤销改的是链接名,目标内容被人动过就拒绝退回——这是保守但不会
+// 丢数据的选择;代价是"指向的内容变了"和"链接被换成了普通文件"分不开。
+// 真要区分得对链接单独建档,留给单独一轮,不在安全修复里顺手改语义。
 type Fingerprint struct {
 	Size      int64  `json:"size"`
 	ModTimeNS int64  `json:"mtime_ns"`
@@ -221,21 +226,53 @@ func readTopJournal(path string) (journalFile, bool, error) {
 	return journalFile{Time: jf.Time, Renames: partial}, true, nil
 }
 
-// journalHasAll reports whether every op in partial is already in main.
+// journalHasAll reports whether every undoable op in partial is already in main.
+//
+// 只认 Applied==true 的主日志记录。撤销过的记录仍然留在文件里(标志翻成
+// false),它证明的是"这批曾经做过、后来退回去了",不是"这批已经落盘"。
+// 以前只比 Dir/Old/New,于是"改名 → 撤销 → 再把同一对名字改一次、中途崩溃"
+// 的 .partial 会被当成上一批的残留删掉,那几个已经改过名的文件就再也退不
+// 回去了。
+//
+// partial 项带指纹时,主日志必须有一条指纹完全相同的记录:同名不同内容是
+// 另一批改名,不能互相抵消。
 func journalHasAll(main, partial []RenameOp) bool {
-	if len(main) == 0 {
-		return false
-	}
-	have := make(map[string]bool, len(main))
+	have := make(map[string][]*Fingerprint, len(main))
 	for _, op := range main {
-		have[op.Dir+"\x00"+op.OldName+"\x00"+op.NewName] = true
+		if !op.Applied {
+			continue
+		}
+		k := op.Dir + "\x00" + op.OldName + "\x00" + op.NewName
+		have[k] = append(have[k], op.FP)
 	}
+	matched := 0
 	for _, op := range partial {
-		if !have[op.Dir+"\x00"+op.OldName+"\x00"+op.NewName] {
+		if !op.Applied {
+			continue
+		}
+		matched++
+		cands, ok := have[op.Dir+"\x00"+op.OldName+"\x00"+op.NewName]
+		if !ok || !fingerprintIn(cands, op.FP) {
 			return false
 		}
 	}
-	return true
+	return matched > 0
+}
+
+// fingerprintIn reports whether want matches one of the recorded
+// fingerprints. A nil want means the partial entry came from an older build
+// that did not record one; there is nothing to compare, so fall back to the
+// name triple alone instead of calling a finished batch unfinished.
+func fingerprintIn(have []*Fingerprint, want *Fingerprint) bool {
+	if want == nil {
+		return true
+	}
+	for _, fp := range have {
+		if fp != nil && *fp == *want {
+			return true
+		}
+	}
+	return false
 }
 
 // JournalSummary 是"撤销上次"该说给人听的话:什么时候改的、几个文件、都是谁。
