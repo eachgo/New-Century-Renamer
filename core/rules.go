@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"unicode"
 )
 
 // Rule is one step of the rename pipeline. Rules are applied in order to
@@ -44,6 +46,12 @@ func ParseRules(specs []string) ([]Rule, error) {
 			if !ok {
 				return nil, fmt.Errorf("规则 %d：if 前缀缺少 >> 分隔符", i+1)
 			}
+			if pat == "" {
+				return nil, fmt.Errorf("规则 %d：if 前缀的通配符不能为空", i+1)
+			}
+			if err := checkPattern(pat); err != nil {
+				return nil, fmt.Errorf("规则 %d：if 前缀的%s", i+1, err)
+			}
 			filter, spec = pat, inner
 		}
 		name, argstr, _ := strings.Cut(spec, "=")
@@ -76,6 +84,12 @@ func ParseRules(specs []string) ([]Rule, error) {
 			r, err = newSeqRule(argstr)
 		case "filter":
 			pat, flags, _ := strings.Cut(argstr, ",")
+			if pat == "" {
+				return nil, fmt.Errorf("规则 %d：filter 需要通配符模式（如 *.mp3）", i+1)
+			}
+			if err := checkPattern(pat); err != nil {
+				return nil, fmt.Errorf("规则 %d：filter %s", i+1, err)
+			}
 			r = filterStep{pattern: pat, invert: strings.Contains(flags, "invert")}
 		case "unfilter":
 			r = unfilterStep{}
@@ -107,6 +121,16 @@ func ParseRules(specs []string) ([]Rule, error) {
 		rules = append(rules, r)
 	}
 	return rules, nil
+}
+
+// checkPattern rejects a wildcard pattern that filepath.Match cannot parse.
+// Matching is case-insensitive elsewhere; syntax checking is not affected by
+// that, so the original pattern is fine here.
+func checkPattern(pat string) error {
+	if _, err := filepath.Match(pat, ""); err != nil {
+		return fmt.Errorf("通配符模式 %q 不合法：%v", pat, err)
+	}
+	return nil
 }
 
 // ---- filter wrapper ----
@@ -222,7 +246,10 @@ func (t templateRule) Apply(ctx *Ctx, dir, name string) (string, error) {
 			return name, nil
 		}
 	}
-	out := ExpandVars(tpl, ctx, dir, name)
+	out, unresolved := expandVarsDetailed(tpl, ctx, dir, name)
+	if len(unresolved) > 0 {
+		return name, fmt.Errorf("无法读取文件元数据，变量无法展开：%s（文件可能已被移动或删除）", strings.Join(unresolved, "、"))
+	}
 	// 展开之后还留着 <…> 形状的,是不认识的变量名。不报错的话它会原样
 	// 进到文件名里(或者被后面 sanitize 悄悄删掉),用户完全看不出哪里错了。
 	if unknown := unknownVars(out); len(unknown) > 0 {
@@ -369,13 +396,21 @@ func (c caseRule) Apply(ctx *Ctx, dir, name string) (string, error) {
 		return strings.ToUpper(name), nil
 	case "lower":
 		return strings.ToLower(name), nil
-	default:
+	case "title":
 		words := strings.Fields(name)
 		for i, w := range words {
-			words[i] = strings.ToUpper(w[:1]) + w[1:]
+			rs := []rune(w)
+			if len(rs) == 0 {
+				continue
+			}
+			// 按 rune 取首字符:w[:1] 是"第一个字节",中文、é、emoji
+			// 都会被劈成半个字符,变成非法的 U+FFFD。
+			rs[0] = unicode.ToTitle(rs[0])
+			words[i] = string(rs)
 		}
 		return strings.Join(words, " "), nil
 	}
+	return name, nil
 }
 
 // ---- insert / delete (positions may be negative = from end; insert also
@@ -396,7 +431,7 @@ func newInsertRule(args []string) (Rule, error) {
 	}
 	pos, err := strconv.Atoi(args[0])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("POS 需为整数：%q", args[0])
 	}
 	return insertRule{pos: pos, text: args[1]}, nil
 }
@@ -424,10 +459,21 @@ func newDeleteRule(args []string) (Rule, error) {
 	if err1 != nil || err2 != nil {
 		return nil, fmt.Errorf("POS、LEN 需为整数")
 	}
+	if n < 0 {
+		return nil, fmt.Errorf("LEN 不能为负数（要删除的字符数必须 ≥ 0，得到 %d）", n)
+	}
 	return deleteRule{pos, n}, nil
 }
 
 func (r deleteRule) Apply(ctx *Ctx, dir, name string) (string, error) {
+	// 第二道闸:规则可能来自导入的 JSON 或直接构造,负数 LEN 会让
+	// rs[j:] 的 j 小于 0 而 panic。
+	if r.n < 0 {
+		return name, fmt.Errorf("删除长度不能为负数：%d", r.n)
+	}
+	if r.n == 0 {
+		return name, nil
+	}
 	rs := []rune(name)
 	i := normPos(r.pos, len(rs))
 	j := i + r.n
@@ -466,6 +512,9 @@ func newTruncateRule(args []string) (Rule, error) {
 }
 
 func (t truncateRule) Apply(ctx *Ctx, dir, name string) (string, error) {
+	if t <= 0 {
+		return name, nil
+	}
 	stem, ext := splitExt(name)
 	rs := []rune(stem)
 	if len(rs) <= int(t) {
@@ -512,6 +561,7 @@ func splitExt(name string) (stem, ext string) {
 // <N> the number text; without tpl the number is appended to the stem.
 
 type seqRule struct {
+	id                 int // 规则实例序号:两条 seq 规则共用一张 Counters,靠它隔离
 	start, width, step int
 	letters            bool
 	upper              bool
@@ -519,79 +569,120 @@ type seqRule struct {
 	tpl                string
 }
 
+var seqRuleSerial uint64
+
+func nextSeqRuleID() int {
+	return int(atomic.AddUint64(&seqRuleSerial, 1))
+}
+
 func newSeqRule(argstr string) (Rule, error) {
-	r := seqRule{start: 1, width: 2, step: 1, upper: true, group: "none"}
-	if argstr == "" {
-		return r, nil
-	}
-	if !strings.Contains(argstr, ":") {
-		// legacy positional START,WIDTH,STEP
-		args := strings.Split(argstr, ",")
-		var err error
-		if v := val(args, 0); v != "" {
-			if r.start, err = strconv.Atoi(v); err != nil {
-				return nil, err
+	r := seqRule{id: nextSeqRuleID(), start: 1, width: 2, step: 1, upper: true, group: "none"}
+	if argstr != "" {
+		if !strings.Contains(argstr, ":") {
+			// legacy positional START,WIDTH,STEP
+			args := strings.Split(argstr, ",")
+			var err error
+			if v := val(args, 0); v != "" {
+				if r.start, err = strconv.Atoi(v); err != nil {
+					return nil, fmt.Errorf("START 需为整数：%q", v)
+				}
 			}
-		}
-		if v := val(args, 1); v != "" {
-			if r.width, err = strconv.Atoi(v); err != nil {
-				return nil, err
+			if v := val(args, 1); v != "" {
+				if r.width, err = strconv.Atoi(v); err != nil {
+					return nil, fmt.Errorf("WIDTH 需为整数：%q", v)
+				}
 			}
-		}
-		if v := val(args, 2); v != "" {
-			if r.step, err = strconv.Atoi(v); err != nil {
-				return nil, err
+			if v := val(args, 2); v != "" {
+				if r.step, err = strconv.Atoi(v); err != nil {
+					return nil, fmt.Errorf("STEP 需为整数：%q", v)
+				}
 			}
-		}
-		return r, nil
-	}
-	// key:value pairs; tpl takes the remainder of the string
-	rest := argstr
-	for rest != "" {
-		var kv string
-		if i := strings.Index(rest, ","); i >= 0 {
-			kv, rest = rest[:i], rest[i+1:]
 		} else {
-			kv, rest = rest, ""
+			// key:value pairs; tpl takes the remainder of the string
+			rest := argstr
+			for rest != "" {
+				var kv string
+				if i := strings.Index(rest, ","); i >= 0 {
+					kv, rest = rest[:i], rest[i+1:]
+				} else {
+					kv, rest = rest, ""
+				}
+				k, v, _ := strings.Cut(kv, ":")
+				var err error
+				switch k {
+				case "start":
+					if r.start, err = strconv.Atoi(v); err != nil {
+						return nil, fmt.Errorf("start 需为整数：%q", v)
+					}
+				case "width":
+					if r.width, err = strconv.Atoi(v); err != nil {
+						return nil, fmt.Errorf("width 需为整数：%q", v)
+					}
+				case "step":
+					if r.step, err = strconv.Atoi(v); err != nil {
+						return nil, fmt.Errorf("step 需为整数：%q", v)
+					}
+				case "base":
+					switch v {
+					case "digit":
+						r.letters = false
+					case "letter":
+						r.letters = true
+					default:
+						return nil, fmt.Errorf("base 需要 digit 或 letter，得到 %q", v)
+					}
+				case "case":
+					switch v {
+					case "upper":
+						r.upper = true
+					case "lower":
+						r.upper = false
+					default:
+						return nil, fmt.Errorf("case 需要 upper 或 lower，得到 %q", v)
+					}
+				case "group":
+					switch v {
+					case "none", "ext", "dir":
+						r.group = v
+					default:
+						return nil, fmt.Errorf("group 需要 none、ext 或 dir，得到 %q", v)
+					}
+				case "tpl":
+					r.tpl = v
+					if idx := strings.Index(rest, ","); idx >= 0 {
+						r.tpl += rest[:idx]
+						rest = rest[idx+1:]
+					} else {
+						r.tpl += rest
+						rest = ""
+					}
+				default:
+					return nil, fmt.Errorf("未知参数 %q", k)
+				}
+			}
 		}
-		k, v, _ := strings.Cut(kv, ":")
-		var err error
-		switch k {
-		case "start":
-			if r.start, err = strconv.Atoi(v); err != nil {
-				return nil, err
-			}
-		case "width":
-			if r.width, err = strconv.Atoi(v); err != nil {
-				return nil, err
-			}
-		case "step":
-			if r.step, err = strconv.Atoi(v); err != nil {
-				return nil, err
-			}
-		case "base":
-			r.letters = v == "letter"
-		case "case":
-			r.upper = v != "lower"
-		case "group":
-			r.group = v
-		case "tpl":
-			r.tpl = v
-			if idx := strings.Index(rest, ","); idx >= 0 {
-				r.tpl += rest[:idx]
-				rest = rest[idx+1:]
-			} else {
-				r.tpl += rest
-				rest = ""
-			}
-		default:
-			return nil, fmt.Errorf("未知参数 %q", k)
-		}
+	}
+	if err := r.validate(); err != nil {
+		return nil, err
 	}
 	return r, nil
 }
 
+func (r seqRule) validate() error {
+	if r.width < 0 {
+		return fmt.Errorf("width 不能为负数（得到 %d）：负宽度会左对齐并补出空格", r.width)
+	}
+	if r.width > 255 {
+		return fmt.Errorf("width 过大（%d），最多 255", r.width)
+	}
+	return nil
+}
+
 func (r seqRule) Apply(ctx *Ctx, dir, name string) (string, error) {
+	// 执行侧同样防御:直接构造的规则不该让格式化宽度失控。
+	if r.width < 0 || r.width > 255 {
+		return name, fmt.Errorf("序号宽度不合法：%d（应为 0–255）", r.width)
+	}
 	// group key: numbering restarts within each group
 	g := ""
 	switch r.group {
@@ -601,7 +692,9 @@ func (r seqRule) Apply(ctx *Ctx, dir, name string) (string, error) {
 	case "dir":
 		g = dir
 	}
-	key := fmt.Sprintf("seq|%s", g)
+	// 规则实例也进 key:两条 seq 规则(如 seq=1,2,1 + seq=100,2,1)
+	// 曾经共用 "seq|" 计数器,第二条会从第二条文件起接着第一条的数。
+	key := fmt.Sprintf("seq|%d|%s", r.id, g)
 	if ctx.Counters == nil {
 		ctx.Counters = map[string]int{}
 	}

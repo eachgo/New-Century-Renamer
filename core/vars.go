@@ -58,8 +58,35 @@ func randToken(n, mode int) string {
 // ExpandVars resolves <VAR> placeholders in a template, xTools-style.
 // Built-ins first, then <META:...>, then <AI:...>, then <Pinyin:...>.
 func ExpandVars(tpl string, ctx *Ctx, dir, name string) string {
+	out, _ := expandVarsDetailed(tpl, ctx, dir, name)
+	return out
+}
+
+// expandVarsDetailed is ExpandVars plus the names of known variables that
+// could not be resolved because the file's metadata was unavailable: the
+// file is gone, or the platform would not let us read it.
+//
+// templateRule uses that list to keep two different mistakes apart. A
+// vanished file makes <SIZE>/<DATE>/<CRC32> impossible to compute, and
+// saying "模板里有不认识的变量：<SIZE>" is simply false — the variable is
+// known, the file is not there. A truly misspelled variable (<.EXTX>) still
+// falls through to unknownVars and is reported as a typo.
+//
+// Unresolved known variables expand to the empty string here, so callers
+// that ignore the second result (ExpandVars, replaceRule) never emit a
+// literal "<SIZE>" into a file name where CheckName would reject it.
+func expandVarsDetailed(tpl string, ctx *Ctx, dir, name string) (string, []string) {
+	var unresolved []string
+	seen := map[string]bool{}
+	markUnresolved := func(key string) string {
+		if !seen[key] {
+			seen[key] = true
+			unresolved = append(unresolved, "<"+key+">")
+		}
+		return ""
+	}
 	var re = regexp.MustCompile(`<([^<>]+)>`)
-	return re.ReplaceAllStringFunc(tpl, func(m string) string {
+	out := re.ReplaceAllStringFunc(tpl, func(m string) string {
 		key := m[1 : len(m)-1]
 		stem, ext := splitExt(name)
 		switch {
@@ -77,7 +104,7 @@ func ExpandVars(tpl string, ctx *Ctx, dir, name string) string {
 			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
 				return fmt.Sprintf("%d", fi.Size())
 			}
-			return m
+			return markUnresolved(key)
 		case key == "R":
 			return randToken(8, 2)
 		case key == "DATE", key == "TIME", key == "Y", key == "M", key == "D",
@@ -85,7 +112,7 @@ func ExpandVars(tpl string, ctx *Ctx, dir, name string) string {
 			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
 				return timeFormat(key, fi.ModTime())
 			}
-			return m
+			return markUnresolved(key)
 		case key == "CDATE", key == "CTIME", key == "CY", key == "CM", key == "CD",
 			key == "CH", key == "CTM", key == "CS":
 			return timeFormat(strings.TrimPrefix(key, "C"), time.Now())
@@ -95,7 +122,7 @@ func ExpandVars(tpl string, ctx *Ctx, dir, name string) string {
 			p := filepath.Join(dir, name)
 			b, err := os.ReadFile(p)
 			if err != nil {
-				return m
+				return markUnresolved(key)
 			}
 			return fmt.Sprintf("%08X", crc32.ChecksumIEEE(b))
 		case strings.HasPrefix(key, "META:"):
@@ -128,6 +155,7 @@ func ExpandVars(tpl string, ctx *Ctx, dir, name string) string {
 		}
 		return m
 	})
+	return out, unresolved
 }
 
 var pinyinArgs = pinyin.NewArgs()
