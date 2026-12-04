@@ -222,6 +222,21 @@ func main() {
 func applyAndReport(plan []core.RenameOp, journal string) int {
 	rep, err := core.ApplyPlanReport(plan, journal, nil)
 	if err != nil {
+		// 日志写失败时磁盘上可能已经改了一部分:core 每成功一个就先追加
+		// .partial,之后的增量或整批写盘才失败。这时只说一句"错误",用户
+		// 会以为一个文件都没动,转头再跑一遍就会撞上"目标已存在"。
+		if rep.Renamed > 0 {
+			fmt.Printf("已执行：%s\n", summarizeApply(rep))
+			fmt.Fprintf(os.Stderr, "错误：撤销日志写入失败：%v\n", err)
+			fmt.Fprintf(os.Stderr, "日志路径：%s\n", journal)
+			if _, statErr := os.Stat(journal + ".partial"); statErr == nil {
+				fmt.Printf("已更名的 %d 个文件在增量日志 %s 里有记录，可用 `ncreamer undo -journal %s` 撤销\n",
+					rep.Renamed, journal+".partial", journal)
+			} else {
+				fmt.Println("警告：这批更名没有留下任何撤销记录，`ncreamer undo` 无法还原")
+			}
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "错误：", err)
 		return 1
 	}

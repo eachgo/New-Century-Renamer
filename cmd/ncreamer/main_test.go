@@ -300,3 +300,75 @@ func TestImportApplyAllFailedExitsNonZero(t *testing.T) {
 	}
 	assertNoJournal(t, dir)
 }
+
+// 改名已生效、但撤销日志写不进去:必须如实报出已更名的数量、日志路径和
+// 失败原因,并以非零码退出。只说一句"错误"会让用户以为一个文件都没动,
+// 再跑一遍就会撞上"目标已存在"。
+func TestApplyJournalWriteFailureReportsRenamed(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "a.txt", "a")
+	// 用一个普通文件占住日志的父目录:改名能成功,写 .partial 时
+	// MkdirAll 必然失败(不是目录)。
+	write(t, dir, "blocker", "not a directory")
+	journal := filepath.Join(dir, "blocker", "j.json")
+
+	r := run(t, dir, "-r", "case=upper", "-apply", "-journal", journal, "a.txt")
+	if r.code == 0 {
+		t.Fatalf("日志写失败却退出 0：\n%s%s", r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "成功 1 个") {
+		t.Fatalf("没有如实报告已更名的数量：\n%s", r.stdout)
+	}
+	if !strings.Contains(r.stderr, "撤销日志写入失败") {
+		t.Fatalf("没有说清日志写入失败：\n%s", r.stderr)
+	}
+	if !strings.Contains(r.stderr, journal) {
+		t.Fatalf("错误里缺少日志路径 %s：\n%s", journal, r.stderr)
+	}
+	if strings.Contains(r.stdout, "可用 `ncreamer undo") {
+		t.Fatalf("没有撤销记录时不应声称可以撤销：\n%s", r.stdout)
+	}
+	if !hasName(t, dir, "A.TXT") || hasName(t, dir, "a.txt") {
+		t.Fatalf("改名应已在磁盘上生效：%v", names(t, dir))
+	}
+}
+
+// 增量日志写进去了、整批日志落盘失败:除了如实报告,还要指出 .partial
+// 里仍有可撤销的记录,而且这条提示必须真的能撤销回原名。
+func TestApplyJournalFinalWriteFailurePointsAtPartial(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "a.txt", "a")
+	// 日志路径本身是一个目录:增量日志 <journal>.partial 能写,
+	// 最后把临时文件 rename 成这个目录时必然失败。
+	journal := filepath.Join(dir, "journaldir")
+	if err := os.Mkdir(journal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := run(t, dir, "-r", "case=upper", "-apply", "-journal", journal, "a.txt")
+	if r.code == 0 {
+		t.Fatalf("整批日志落盘失败却退出 0：\n%s%s", r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "成功 1 个") || !strings.Contains(r.stdout, "增量日志") {
+		t.Fatalf("没有报告成功数或增量日志位置：\n%s", r.stdout)
+	}
+	if !strings.Contains(r.stderr, "撤销日志写入失败") || !strings.Contains(r.stderr, journal) {
+		t.Fatalf("错误里缺少失败原因或日志路径：\n%s", r.stderr)
+	}
+	partial := journal + ".partial"
+	b, err := os.ReadFile(partial)
+	if err != nil {
+		t.Fatalf("增量日志应留有可撤销记录：%v", err)
+	}
+	if !strings.Contains(string(b), "A.TXT") {
+		t.Fatalf("增量日志里没有已更名的文件：\n%s", b)
+	}
+
+	u := run(t, dir, "undo", "-journal", journal)
+	if u.code != 0 {
+		t.Fatalf("按提示用增量日志撤销应成功，实际 %d：\n%s%s", u.code, u.stdout, u.stderr)
+	}
+	if !hasName(t, dir, "a.txt") || hasName(t, dir, "A.TXT") {
+		t.Fatalf("撤销后名字不对：%v", names(t, dir))
+	}
+}
