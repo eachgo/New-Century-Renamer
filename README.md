@@ -159,7 +159,7 @@ cd gui && go build .                        # GUI(纯 Go,无 cgo)
 底部的状态栏横贯整窗、始终可见：左边一行是状态与警示文字（"N 个将更名""M 个有问题"、正在等模型的秒数），右边是主操作按钮。
 
 1. 把文件或文件夹拖进来（也可以点"添加"）；
-2. 在左边点功能，它会变成右边的一步——"转拼音""提取元数据""加序号"……想加几步加几步；
+2. 在左边点功能，它会在中间变成一步——"转拼音""提取元数据""加序号"……想加几步加几步；
 3. 点中某一步改它的参数，右边的列表**实时**跟着变，每个文件一行：原名 → 新名；
 4. 看着对了，点右下角的执行；
 5. 万一不对，点右下角的撤销。
@@ -189,6 +189,8 @@ ncreamer -apply -r pinyin 某目录/
 ncreamer undo -journal .ncreamer-journal.json
 ```
 
+选项写在文件路径前后都可以（如 `ncreamer 某目录/ -r pinyin`）；文件名本身以 `-` 开头时，用 `--` 结束选项。无法识别的选项会直接报错并以非零码退出，不会被当成文件名静默忽略。
+
 输出的样子：
 
 ```
@@ -209,7 +211,7 @@ ncreamer undo -journal .ncreamer-journal.json
 | 规则 | 作用 | 例子 |
 |---|---|---|
 | `template=T` | 用模板重建文件名，T 里可用变量 | `template=<META:artist> - <META:title><.EXT>` |
-| `replace=OLD,NEW[,regex]` | 替换；带 `regex` 时 OLD 是正则，NEW 可用 `$1`；参数里的 `,` 和 `\` 用 `\` 转义 | `replace=（,(` |
+| `replace=OLD,NEW[,regex]` | 替换；带 `regex` 时 OLD 是正则，NEW 可用 `$1`（字面 `$` 写 `$$`）；参数里的 `,` 和 `\` 用 `\` 转义 | `replace=（,(` |
 | `seq=START[,WIDTH[,STEP]]` | 追加序号，按宽度补零；也支持键值写法 `seq=start:1,width:2,step:1`，另有 `base:letter`（字母编号）、`group:ext\|dir`（分组重新计数）、`tpl:……`（自定义拼法，其中 `<N>` 是序号文本） | `seq=1,2` → `01`、`02` |
 | `nfo[=T][,file=P]` | **按 `.nfo` 编号命名**：用文件名开头的编号（`01`）或 `SxxExx` 去 NFO 里找对应那一集，取它的标题。默认读同文件夹的 `.nfo`，加 `file=P` 可指定某个 NFO（含完整路径）。T 可写 `<NFO:title>` `<NFO:showtitle>` `<NFO:year>` `<NFO:season>` `<NFO:episode>` 或组合变量 `<NFOName>`；省略 T 时默认 `剧名 - S01E01 - 标题`（电影为 `标题 (年份)`）。**编号在 NFO 里找不到就报错跳过，绝不猜** | `nfo` → `Severance - S01E01 - Good News About Hell.mkv` |
 | `pinyin` | 汉字转拼音，全角字母数字转半角 | `张三丰.txt` → `zhangsanfeng.txt` |
@@ -223,6 +225,8 @@ ncreamer undo -journal .ncreamer-journal.json
 | `ext=NEWEXT` | 改扩展名，留空则去掉扩展名 | |
 | `filter=模式[,invert]` / `unfilter` | 只让名字匹配通配符的文件走后面的步骤（加 `invert` 反向） | `filter=*.mp3` |
 | `scope=name\|ext` | 后面的步骤只作用于文件名或只作用于扩展名 | |
+
+> `replace` 带 `regex` 时，替换模板里的 `$1`、`${1}` 是捕获组引用；要写字面的 `$` 必须写成 `$$`（Go `ReplaceAllString` 的语义），否则 `$` 后面的字符会被当成组名一起吞掉。
 
 单条规则也可以直接加前缀只作用于部分文件，写法是 `if:模式>>规则`：
 
@@ -283,9 +287,9 @@ export NCREAMER_AI_TIMEOUT=600   # 单位:秒
 export NCREAMER_AI_CONCURRENCY=4   # 一次同时问几个;小模型跑不动就调小(比如 1~2)
 ```
 
-用远程 API 也行(GUI 设置里填,优先级高于环境变量),但**默认设计是把你家硬盘上的东西留在家里的机器上**——文件内容只在你开启那一刻发一次,结果缓存下来,反复改别的参数不会重复请求、也不会重复上传。
+用远程 API 也行(GUI 设置里填,优先级高于环境变量),但**默认设计是把你家硬盘上的东西留在家里的机器上**。缓存只在**一次预览内**有效：同一次预览里重复用到同一条 AI 结果时会直接复用；但重新触发预览（包括改参数、排序、增删文件）都可能再次请求模型，必要时会再次上传文件内容。用远程 API 时要留意费用与上传边界。
 
-> 这一步是唯一会联网的步骤,所以只有你显式点"预览"或运行命令时才会发生一次。
+> 这一步是唯一会联网的步骤；只有你显式点"预览"或运行命令行时才会请求模型。
 
 ### 按 NFO 编号命名：元数据和编号之间的那一步
 
@@ -308,7 +312,7 @@ ncreamer -r 'nfo=<NFO:showtitle> 第<NFO:episode>集 - <NFO:title><.EXT>' 某剧
 默认读当前文件所在文件夹里的 `.nfo`；如果 NFO 在别处、或一个 NFO 要同时管多个文件夹，用 `file=` 指定它（完整路径，Windows 反斜杠照写）：
 
 ```bash
-ncreamer -r 'nfo=file=D:\TV\Severance	vshow.nfo' 某目录/
+ncreamer -r 'nfo=file=D:\TV\Severance\tvshow.nfo' 某目录/
 ```
 
 它有个刻意的"死板"之处：**编号对不上就报错，绝不去猜。** 如果 NFO 里有分集标题、而某个文件的编号在 NFO 里找不到（比如 `09.mkv` 但 NFO 只到第 5 集），这个文件会被标成"有问题"并原样跳过——因为编号是这套流程唯一的锚点，一旦编号本身是错的，任何"聪明"的兜底都会把某一集的标题安到另一集头上。**编号准确，是这个功能的前提**。
