@@ -31,9 +31,69 @@ elseif ($Version -ne $guiVersion) {
 
 # 用 "os/arch" 字符串避免嵌套数组被 PowerShell 展平
 $targets = if ($All) {
-    @("windows/amd64", "windows/arm64", "linux/amd64", "linux/arm64", "darwin/arm64")
+    @("windows/amd64", "windows/arm64", "linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64")
 } else {
     @(((go env GOOS).Trim() + "/" + (go env GOARCH).Trim()))
+}
+
+# Compress-Archive 在 Windows 上写出的 zip entry ExternalAttributes 全是 0,
+# 在 macOS 上解压后 ncreamer-gui.app/Contents/MacOS/ncreamer-gui 没有可执行
+# 位,双击直接报错。这里手工写 zip:目录 040755、文件 0100755 写进
+# ExternalAttributes 高 16 位(zip 的 Unix st_mode 约定),Windows 上打的
+# 包在 macOS 上也能直接运行。
+function New-UnixZip([string]$SourceDir, [string]$Destination) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $source = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\', '/')
+    $parent = Split-Path -Parent $source
+    $root = Split-Path -Leaf $source
+    $baseLen = $parent.Length + 1
+
+    $dirMode = [int64]0x41ED0000   # 040755 << 16
+    $exeMode = [int64]0x81ED0000   # 0100755 << 16
+    $plainMode = [int64]0x81A40000 # 0100644 << 16
+
+    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+    $fs = [System.IO.File]::Open($Destination, [System.IO.FileMode]::CreateNew)
+    try {
+        $zip = [System.IO.Compression.ZipArchive]::new(
+            $fs,
+            [System.IO.Compression.ZipArchiveMode]::Create,
+            $false,
+            [System.Text.Encoding]::UTF8)
+        try {
+            $rootEntry = $zip.CreateEntry($root + "/")
+            $rootEntry.ExternalAttributes = $dirMode
+
+            Get-ChildItem -LiteralPath $source -Recurse -Force -Directory | ForEach-Object {
+                $rel = $_.FullName.Substring($baseLen).Replace('\', '/')
+                $entry = $zip.CreateEntry($rel + "/")
+                $entry.ExternalAttributes = $dirMode
+            }
+            Get-ChildItem -LiteralPath $source -Recurse -Force -File | ForEach-Object {
+                $rel = $_.FullName.Substring($baseLen).Replace('\', '/')
+                # CreateEntryFromFile 是 ZipArchive 的扩展方法,PowerShell
+                # 不会把它挂到实例上,只能从 ZipFileExtensions 静态调用。
+                $entry = [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip,
+                    $_.FullName,
+                    $rel,
+                    [System.IO.Compression.CompressionLevel]::Optimal)
+                # .app 里只有 Contents/MacOS 下的是可执行文件;Info.plist
+                # 之类保持 0644,和正常的 bundle 一致。
+                if ($rel -like '*Contents/MacOS/*') {
+                    $entry.ExternalAttributes = $exeMode
+                } else {
+                    $entry.ExternalAttributes = $plainMode
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } finally {
+        $fs.Dispose()
+    }
 }
 
 function Build-Cli([string]$goos, [string]$goarch) {
@@ -70,8 +130,7 @@ function Build-Gui([string]$goos, [string]$goarch) {
         "darwin" {
             # macOS 要的是 .app 包(双击即开),不是裸二进制
             $out = Join-Path $dist "ncreamer-gui-$goos-$goarch.zip"
-            if (Test-Path $out) { Remove-Item $out -Force }
-            Compress-Archive -Path (Join-Path $built "ncreamer-gui.app") -DestinationPath $out
+            New-UnixZip (Join-Path $built "ncreamer-gui.app") $out
         }
         default {
             # Linux 的图标在 .desktop 里指向 png,裸二进制会丢图标,

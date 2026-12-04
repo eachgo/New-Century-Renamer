@@ -6,9 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号(不含 v,仅手动触发时使用)"
+        description: "版本号(不含 v,必须形如 0.2.0;不再提供默认值,避免误发旧版本)"
         required: true
-        default: "0.1.11"
 
 permissions:
   contents: write
@@ -17,9 +16,50 @@ env:
   GOTOOLCHAIN: auto
 
 jobs:
+  # 发布前的测试门禁:tag 一旦推上去就会产生 Release,坏提交不能只靠
+  # 发完之后再回滚。这里跑的和 ci.yml 的 Linux 任务同口径。
+  test:
+    name: 发布前测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: gui/go.mod
+          cache-dependency-path: |
+            go.sum
+            gui/go.sum
+
+      # ubuntu-latest 没有任何中日韩字体,GUI 的像素/对比度测试会把
+      # "字形画不出来"读成整块纯色,所以先装字体。
+      - name: 安装中文字体
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: go vet (core + cli)
+        run: go vet ./...
+
+      - name: 测试 (core + cli)
+        run: CGO_ENABLED=0 go test ./... -count=1
+
+      - name: go vet (gui)
+        working-directory: gui
+        run: go vet ./...
+
+      - name: mygo vet (gui)
+        working-directory: gui
+        run: go tool mygo vet .
+
+      - name: 测试 GUI
+        working-directory: gui
+        run: go test . -count=1
+
   release:
     name: 交叉编译并发布
     runs-on: ubuntu-latest
+    needs: test
     steps:
       - uses: actions/checkout@v7
 
@@ -33,11 +73,21 @@ jobs:
       - name: 确定版本号
         id: ver
         shell: bash
+        env:
+          # 不要把这个值直接插进脚本:workflow_dispatch 的输入是不可信文本,
+          # 经 env 传入才能避免 $(...) 之类的注入。
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            v="${{ inputs.version }}"
+            v="${INPUT_VERSION:-}"
           else
             v="${GITHUB_REF_NAME#v}"
+          fi
+          v="${v#v}"
+          if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::版本号 '$v' 不合法:需要 X.Y.Z(可带 -pre 后缀),且不能为空"
+            exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -129,56 +179,6 @@ jobs:
 
           ls -l dist
 
-      # 快捷走 CLI:Linux/macOS 用户几乎一定会用 curl 装下来的一条命令。
-      # 脚本会顺手用 SHA256SUMS.txt 校验,下载被截断/被替换时直接失败。
-      - name: 生成校验和与安装脚本
-        shell: bash
-        run: |
-          set -euo pipefail
-          v="${{ steps.ver.outputs.version }}"
-          base="https://github.com/${{ github.repository }}/releases/download/v${v}"
-          cd dist
-          sha256sum ncreamer-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-          {
-            echo '#!/usr/bin/env bash'
-            echo '# 把 ncreamer CLI 装到 $PREFIX/bin(默认 /usr/local/bin)'
-            echo 'set -euo pipefail'
-            echo "VERSION=\"\${NCREAMER_VERSION:-$v}\""
-            echo "BASE=\"$base\""
-            echo 'PREFIX="${PREFIX:-/usr/local}"'
-            echo 'os="$(uname -s | tr "[:upper:]" "[:lower:]")"'
-            echo 'arch="$(uname -m)"'
-            echo 'case "$arch" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "不支持的架构: $arch"; exit 1 ;; esac'
-            echo 'case "$os" in darwin|linux) ;; *) echo "不支持的系统: $os(Windows 请直接下载 exe)"; exit 1 ;; esac'
-            echo 'bin="ncreamer-${os}-${arch}"'
-            echo 'tmp="$(mktemp)"; sums="$(mktemp)"'
-            echo 'trap '"'"'rm -f "$tmp" "$sums"'"'"' EXIT'
-            echo 'echo "下载 $BASE/$bin"'
-            echo 'curl -fsSL "$BASE/$bin" -o "$tmp"'
-            echo 'curl -fsSL "$BASE/SHA256SUMS.txt" -o "$sums"'
-            echo 'if command -v sha256sum >/dev/null 2>&1; then'
-            echo '  want="$(grep " $bin\$" "$sums" | cut -d" " -f1)"'
-            echo '  got="$(sha256sum "$tmp" | cut -d" " -f1)"'
-            echo 'else'
-            echo '  want="$(grep " $bin\$" "$sums" | cut -d" " -f1)"'
-            echo '  got="$(shasum -a 256 "$tmp" | cut -d" " -f1)"'
-            echo 'fi'
-            echo 'if [ -z "$want" ] || [ "$want" != "$got" ]; then'
-            echo '  echo "校验失败:期望 $want,实际 $got"; exit 1'
-            echo 'fi'
-            echo 'echo "校验通过,安装到 $PREFIX/bin/ncreamer"'
-            echo 'chmod +x "$tmp"'
-            echo 'mkdir -p "$PREFIX/bin"'
-            echo 'mv "$tmp" "$PREFIX/bin/ncreamer"'
-            echo 'echo "完成:ncreamer -v"'
-          } > install.sh
-          sed -i 's/\r$//' install.sh
-          chmod +x install.sh
-          bash -n install.sh   # 语法自检
-          head -5 install.sh
-
       - name: 打包 zip
         shell: bash
         run: |
@@ -190,6 +190,75 @@ jobs:
           ( cd pkg-win && zip -q -r ../ncreamer-windows-amd64.zip . )
           rm -rf pkg-win
           ls -l
+
+      # 快捷走 CLI:Linux/macOS 用户几乎一定会用 curl 装下来的一条命令。
+      # 必须放在 Windows zip 之后:zip 也是要发布的产物,校验和清单里漏了
+      # 它,用户下载后就没法核对。脚本自己也会用 SHA256SUMS.txt 校验。
+      - name: 生成安装脚本与校验和
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${{ steps.ver.outputs.version }}"
+          base="https://github.com/${{ github.repository }}/releases/download/v${v}"
+          cd dist
+
+          {
+            echo '#!/usr/bin/env bash'
+            echo '# 把 ncreamer CLI 装到 $PREFIX/bin(默认 ~/.local/bin,无需 root)'
+            echo 'set -euo pipefail'
+            echo "VERSION=\"\${NCREAMER_VERSION:-$v}\""
+            echo "BASE=\"$base\""
+            echo 'PREFIX="${PREFIX:-$HOME/.local}"'
+            echo 'os="$(uname -s | tr "[:upper:]" "[:lower:]")"'
+            echo 'arch="$(uname -m)"'
+            echo 'case "$arch" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "不支持的架构: $arch" >&2; exit 1 ;; esac'
+            echo 'case "$os" in darwin|linux) ;; *) echo "不支持的系统: $os(Windows 请直接下载 ncreamer-windows-amd64.zip)" >&2; exit 1 ;; esac'
+            echo 'bin="ncreamer-${os}-${arch}"'
+            echo 'tmp="$(mktemp)"; sums="$(mktemp)"'
+            echo 'trap '"'"'rm -f "$tmp" "$sums"'"'"' EXIT'
+            echo 'echo "下载 $BASE/$bin"'
+            echo 'curl -fsSL "$BASE/$bin" -o "$tmp"'
+            echo 'curl -fsSL "$BASE/SHA256SUMS.txt" -o "$sums"'
+            echo 'if command -v sha256sum >/dev/null 2>&1; then'
+            echo '  want="$(grep -E "[ *]$bin\$" "$sums" | cut -d" " -f1)"'
+            echo '  got="$(sha256sum "$tmp" | cut -d" " -f1)"'
+            echo 'else'
+            echo '  want="$(grep -E "[ *]$bin\$" "$sums" | cut -d" " -f1)"'
+            echo '  got="$(shasum -a 256 "$tmp" | cut -d" " -f1)"'
+            echo 'fi'
+            echo 'if [ -z "$want" ] || [ "$want" != "$got" ]; then'
+            echo '  echo "校验失败:期望 $want,实际 $got" >&2; exit 1'
+            echo 'fi'
+            echo 'echo "校验通过,安装到 $PREFIX/bin/ncreamer"'
+            echo 'if ! mkdir -p "$PREFIX/bin" 2>/dev/null; then'
+            echo '  echo "无法创建 $PREFIX/bin:权限不足。默认安装到 ~/.local 不需要 root;要装到 /usr/local 请用 sudo 运行,或显式指定 PREFIX。" >&2'
+            echo '  exit 1'
+            echo 'fi'
+            echo 'if [ ! -w "$PREFIX/bin" ]; then'
+            echo '  echo "$PREFIX/bin 不可写:请改用 PREFIX=\"$HOME/.local\"(默认),或用 sudo 运行安装脚本。" >&2'
+            echo '  exit 1'
+            echo 'fi'
+            echo 'chmod +x "$tmp"'
+            echo 'mv "$tmp" "$PREFIX/bin/ncreamer"'
+            echo 'echo "完成:$PREFIX/bin/ncreamer -v"'
+            echo 'case ":$PATH:" in'
+            echo '  *":$PREFIX/bin:"*) ;;'
+            echo '  *) echo "提示:$PREFIX/bin 不在 PATH 中,请把 export PATH=\"$PREFIX/bin:\$PATH\" 加到 shell 配置里。" ;;'
+            echo 'esac'
+          } > install.sh
+          sed -i 's/\r$//' install.sh
+          chmod +x install.sh
+          bash -n install.sh   # 语法自检
+
+          # 发布清单:全部 ncreamer-* 产物(含 Windows zip)+ install.sh。
+          # install.sh 自己的校验只按 $bin 精确匹配,不受清单变长影响。
+          sha256sum ncreamer-* install.sh > SHA256SUMS.txt
+          grep -Eq "[ *]ncreamer-windows-amd64\.zip$" SHA256SUMS.txt || {
+            echo "::error::SHA256SUMS.txt 没有覆盖 ncreamer-windows-amd64.zip"
+            exit 1
+          }
+          cat SHA256SUMS.txt
+          head -5 install.sh
 
       - name: 发布
         uses: softprops/action-gh-release@v3
