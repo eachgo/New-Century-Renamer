@@ -5,10 +5,6 @@
 package main
 
 import (
-	"ncreamer/core"
-)
-
-import (
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -16,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ncreamer/core"
 )
 
 // version 为变量以便 build.ps1 用 -ldflags -X 注入
@@ -56,6 +54,10 @@ func usage() {
   -recursive     目录参数时递归列举
   -v             版本
 
+选项可以写在文件路径之前或之后；文件名本身以 - 开头时，用 -- 结束选项。
+例如: ncreamer a.txt -r case=upper
+      ncreamer -r case=upper -- -以横线开头的文件.txt
+
 AI 配置(环境变量): NCREAMER_AI_BASE / NCREAMER_AI_KEY / NCREAMER_AI_MODEL
                    NCREAMER_AI_TIMEOUT(秒, 默认 300; 本地慢模型可调大)
                    NCREAMER_AI_CONCURRENCY(批量并发数, 默认 4)
@@ -66,7 +68,7 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "export" {
 		fs := flag.NewFlagSet("export", flag.ExitOnError)
 		out := fs.String("o", "", "输出 CSV 文件（默认 stdout）")
-		fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		if fs.NArg() == 0 {
 			fatal(fmt.Errorf("用法：ncreamer export [-o list.csv] 文件..."))
 		}
@@ -95,7 +97,7 @@ func main() {
 		fs := flag.NewFlagSet("import", flag.ExitOnError)
 		apply := fs.Bool("apply", false, "实际执行")
 		journal := fs.String("journal", ".ncreamer-journal.json", "日志文件")
-		fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		if fs.NArg() != 1 {
 			fatal(fmt.Errorf("用法：ncreamer import [-apply] list.csv"))
 		}
@@ -120,23 +122,15 @@ func main() {
 			fmt.Println("（预览模式，加 -apply 执行）")
 			return
 		}
-		if err := core.ApplyPlan(plan, *journal); err != nil {
-			fatal(err)
-		}
-		fmt.Printf("已执行，日志 %s；可用 ncreamer undo -journal %s 撤销\n", *journal, *journal)
-		return
+		os.Exit(applyAndReport(plan, *journal))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "undo" {
 		fs := flag.NewFlagSet("undo", flag.ExitOnError)
 		journal := fs.String("journal", ".ncreamer-journal.json", "日志文件")
-		fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		if err := core.UndoJournal(*journal); err != nil {
 			fatal(err)
 		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "-v" {
-		fmt.Println("ncreamer", version)
 		return
 	}
 
@@ -146,6 +140,7 @@ func main() {
 		apply     bool
 		journal   string
 		recursive bool
+		showVer   bool
 	)
 	fs := flag.NewFlagSet("ncreamer", flag.ExitOnError)
 	fs.Var(&ruleArgs, "r", "规则，可重复")
@@ -153,8 +148,13 @@ func main() {
 	fs.BoolVar(&apply, "apply", false, "实际执行")
 	fs.StringVar(&journal, "journal", ".ncreamer-journal.json", "日志文件")
 	fs.BoolVar(&recursive, "recursive", false, "递归")
+	fs.BoolVar(&showVer, "v", false, "版本")
 	fs.Usage = func() { usage() }
-	fs.Parse(os.Args[1:])
+	parseFlags(fs, os.Args[1:])
+	if showVer {
+		fmt.Println("ncreamer", version)
+		return
+	}
 
 	if preset != "" {
 		b, err := os.ReadFile(preset)
@@ -212,10 +212,120 @@ func main() {
 		fmt.Println("（预览模式，加 -apply 执行）")
 		return
 	}
-	if err := core.ApplyPlan(plan, journal); err != nil {
-		fatal(err)
+	os.Exit(applyAndReport(plan, journal))
+}
+
+// applyAndReport 执行计划并如实汇报"磁盘上到底发生了什么"。
+// 只要这批更名没有完整完成(有执行失败,或有因计划错误被跳过的文件),
+// 退出码就是非零,脚本和批处理不会被一句"已执行"骗过去。
+// 一个文件都没改成时,不写日志,也绝不说"日志写入"。
+func applyAndReport(plan []core.RenameOp, journal string) int {
+	rep, err := core.ApplyPlanReport(plan, journal, nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误：", err)
+		return 1
 	}
-	fmt.Printf("已执行，日志写入 %s；可用 `ncreamer undo -journal %s` 撤销\n", journal, journal)
+	incomplete := rep.Failed > 0 || rep.Skipped > 0
+	if rep.Renamed == 0 {
+		fmt.Printf("未执行任何更名（未写入撤销日志）：%s\n", summarizeApply(rep))
+		if incomplete {
+			return 1
+		}
+		return 0
+	}
+	fmt.Printf("已执行：%s\n", summarizeApply(rep))
+	fmt.Printf("日志写入 %s；可用 `ncreamer undo -journal %s` 撤销\n", journal, journal)
+	if incomplete {
+		return 1
+	}
+	return 0
+}
+
+func summarizeApply(rep core.ApplyReport) string {
+	parts := []string{fmt.Sprintf("成功 %d 个", rep.Renamed)}
+	if rep.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d 个", rep.Failed))
+	}
+	if rep.Skipped > 0 {
+		parts = append(parts, fmt.Sprintf("因计划问题跳过 %d 个", rep.Skipped))
+	}
+	if rep.Unchanged > 0 {
+		parts = append(parts, fmt.Sprintf("未变 %d 个", rep.Unchanged))
+	}
+	return strings.Join(parts, "，")
+}
+
+// parseFlags 在交给 flag 之前把选项挪到位置参数前面。
+//
+// Go 的 flag 包在遇到第一个位置参数时停止解析,于是
+// `ncreamer a.txt -r case=upper` 会把 -r 及其值当成文件名静默忽略,
+// 还照样 exit 0。这里按 FlagSet 已注册的选项逐个识别(布尔选项不吞值,
+// 其余选项连下一个参数一起前移),`--` 之后的参数一律按文件名处理。
+// 未知选项直接报错,不再当成文件路径硬塞给后续流程。
+func parseFlags(fs *flag.FlagSet, args []string) {
+	norm, err := normalizeArgs(fs, args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误：", err)
+		fs.Usage()
+		os.Exit(2)
+	}
+	// ExitOnError:解析失败时 flag 已打印原因并以非零码退出。
+	_ = fs.Parse(norm)
+}
+
+func normalizeArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var opts, positional []string
+	afterDashDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if afterDashDash {
+			positional = append(positional, a)
+			continue
+		}
+		if a == "--" {
+			afterDashDash = true
+			continue
+		}
+		if len(a) < 2 || a[0] != '-' {
+			positional = append(positional, a)
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		hasValue := false
+		if k := strings.IndexByte(name, '='); k >= 0 {
+			name, hasValue = name[:k], true
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			if name == "h" || name == "help" {
+				opts = append(opts, a)
+				continue
+			}
+			return nil, fmt.Errorf("未知选项 %s（选项可写在文件路径前后；文件名以 - 开头时用 -- 结束选项）", a)
+		}
+		if hasValue {
+			opts = append(opts, a)
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			opts = append(opts, a)
+			continue
+		}
+		if i+1 >= len(args) {
+			// 缺少参数:原样交给 flag 报错(非零退出)。
+			opts = append(opts, a)
+			continue
+		}
+		i++
+		opts = append(opts, a, args[i])
+	}
+	// 位置参数若以 - 开头(只可能来自 -- 之后),必须再用 -- 保护,
+	// 否则 flag 会把它们重新当成选项。
+	if len(positional) > 0 {
+		opts = append(opts, "--")
+		opts = append(opts, positional...)
+	}
+	return opts, nil
 }
 
 func countOK(plan []core.RenameOp) (n int) {
