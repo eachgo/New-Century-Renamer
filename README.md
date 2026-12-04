@@ -2,6 +2,8 @@
 
 > 让你找回世纪初管理文件的感觉。
 
+> 英文名 **New Century Renamer**、中文名**跨向更名器**、命令名 `ncreamer` 说的是同一个程序：窗口标题和安装包用中英文名，命令行与可执行文件用 `ncreamer`（界面程序是 `ncreamer-gui`）。
+
 > **一句话**：把「改名字」当成一条能反复走的流水线。十几条小规则随便串，
 > 随时看得见每个文件会变成什么；**默认不动文件**，先预览、再执行、改坏了整批撤销。
 >
@@ -60,7 +62,7 @@ HI-FI 厂商开始出新的离线播放器，唱片店重新排队，有人开�
 - [x] **左栏钉选**：常用的那几条（比如"序号前缀"、"按 NFO 编号命名"）右键钉到顶部「常用」组，分组和类别色都不动，只是多一个自己排的入口
 - [x] **单实例 + 外部文件入口**：再点一次图标是把已有窗口提到前面，不是开第二个；在资源管理器里双击、拖到图标上、走"打开方式"，文件都直接进列表
 - [x] **执行前告知 AI 请求量**：有 AI 步骤时，执行按钮旁边写着"将调用 AI N 次"，等多久、花多少心里有数
-- [x] **纯 64 位 / ARM 的现代重制**：单个可执行文件，无安装器、无 cgo，交叉编译一份全平台通用（GUI 是原生界面，由程序自己在 GPU 上绘制，不依赖任何浏览器内核）
+- [x] **纯 64 位 / ARM 的现代重制**：没有 cgo，Windows/macOS 是便携包，Linux 另有 `.deb` / `.rpm`；交叉编译一份全平台通用（GUI 是原生界面，由程序自己在 GPU 上绘制，不依赖任何浏览器内核）
 - [ ] EXIF 当变量用：拍摄时间、机型已经读得到（AI 按内容命名时会一并交给模型），但还没有 `<META:date>` 这种能在模板里直接用的变量
 - [ ] 音频标签写入（目前只读不写）
 
@@ -68,20 +70,21 @@ HI-FI 厂商开始出新的离线播放器，唱片店重新排队，有人开�
 
 ## 安装
 
-不提供安装器——它就是一个可执行文件，删掉即卸载。
+Windows 和 macOS 提供便携包（解压即用，删掉即卸载）；Linux 除便携包外还提供 `.deb` / `.rpm`，装完会出现在应用菜单里。
 
 ### Windows
 
-从 [Releases](https://github.com/eachgo/New-Century-Renamer/releases) 下载对应架构的两个文件，放在同一个文件夹里：
+从 [Releases](https://github.com/eachgo/New-Century-Renamer/releases) 下载 `ncreamer-windows-amd64.zip`，解压后就是一个完整的便携包：
 
 - `ncreamer-gui-windows-amd64.exe` —— 双击打开界面（改名叫 `跨向更名器.exe` 也行，界面不受影响）
 - `ncreamer-windows-amd64.exe` —— 命令行版，适合写进批处理
+- `README.md` / `CHANGELOG.md` —— 离线说明
 
-ARM 版（如骁龙本）把 `amd64` 换成 `arm64`。
+也可以只下载需要的 exe 单独放。ARM 版（如骁龙本）把 `amd64` 换成 `arm64`。
 
 ### macOS / Linux（命令行）
 
-一条命令装 CLI 到 `/usr/local/bin`：
+一条命令装 CLI 到 `~/.local/bin`（不需要 root）：
 
 ```bash
 curl -fsSL https://github.com/eachgo/New-Century-Renamer/releases/latest/download/install.sh | bash
@@ -96,31 +99,49 @@ curl -fsSL https://github.com/eachgo/New-Century-Renamer/releases/latest/downloa
 不放心管道的话也可以手动来：
 
 ```bash
+mkdir -p ~/.local/bin
 curl -LO https://github.com/eachgo/New-Century-Renamer/releases/latest/download/ncreamer-darwin-arm64
 curl -LO https://github.com/eachgo/New-Century-Renamer/releases/latest/download/SHA256SUMS.txt
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing    # Linux 上用 sha256sum -c
-chmod +x ncreamer-darwin-arm64 && mv ncreamer-darwin-arm64 /usr/local/bin/ncreamer
+grep -E "[ *]ncreamer-darwin-arm64$" SHA256SUMS.txt | shasum -a 256 -c -   # Linux 上用 sha256sum -c -
+chmod +x ncreamer-darwin-arm64 && mv ncreamer-darwin-arm64 ~/.local/bin/ncreamer
+```
+
+要装到系统目录可以加 `PREFIX=/usr/local`（这时需要 `sudo` 运行安装脚本，或预先保证目录可写）。装完如果提示找不到 `ncreamer`，把 `~/.local/bin` 加进 `PATH`：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"   # 写进 ~/.bashrc / ~/.zshrc 长期生效
 ```
 
 ### 图形界面（macOS / Linux）
 
-GUI 与 CLI 一样，就是一个可执行文件：
+macOS 发布的是 `.app` 包（解压后双击），Linux 发布的是带图标和 `.desktop` 的 `tar.gz`：
 
 ```bash
-# Apple 芯片用 arm64，Intel Mac 用 amd64
-curl -LO https://github.com/eachgo/New-Century-Renamer/releases/latest/download/ncreamer-gui-darwin-arm64
-chmod +x ncreamer-gui-darwin-arm64 && ./ncreamer-gui-darwin-arm64
+# macOS:Apple 芯片用 arm64,Intel Mac 用 amd64
+curl -LO https://github.com/eachgo/New-Century-Renamer/releases/latest/download/ncreamer-gui-darwin-arm64.zip
+unzip -q ncreamer-gui-darwin-arm64.zip
+open ncreamer-gui.app
 ```
 
 ```bash
-# Linux
-curl -LO https://github.com/eachgo/New-Century-Renamer/releases/latest/download/ncreamer-gui-linux-amd64
-chmod +x ncreamer-gui-linux-amd64 && ./ncreamer-gui-linux-amd64
+# Linux(x86_64 用 amd64,ARM64 用 arm64)
+curl -LO https://github.com/eachgo/New-Century-Renamer/releases/latest/download/ncreamer-gui-linux-amd64.tar.gz
+mkdir -p ncreamer-gui && tar xzf ncreamer-gui-linux-amd64.tar.gz -C ncreamer-gui
+./ncreamer-gui/ncreamer-gui
+```
+
+Debian/Ubuntu 和 Fedora/openSUSE 也可以直接装包，装完从应用菜单启动：
+
+```bash
+sudo apt install ./ncreamer-gui_*_amd64.deb          # Debian / Ubuntu
+sudo dnf install ./ncreamer-gui-*-1.amd64.rpm        # Fedora / openSUSE(RPM)
 ```
 
 > macOS 上没签名没公证，首次打开会被 Gatekeeper 拦一下：右键点图标 → 打开，或者到"系统设置 → 隐私与安全性"里放行一次。
 
 界面是程序自己在 GPU 上画的（纯 Go，没有 cgo），**不需要装浏览器内核、也不需要 WebKitGTK**。运行时它通过 `purego` 动态加载系统基础库：Linux 上是 `libepoxy` / `libEGL` / `libpango` / `libX11`（桌面发行版通常已经装好，最小化安装可能需要补 `libegl1 libepoxy0 libpango-1.0-0 libx11-6`），并且需要一个图形会话（X11 或 Wayland）。纯命令行的服务器上请用 CLI 版。
+
+> **配置和日志放在哪**：GUI 的设置与自定义流程、撤销日志都写在系统用户配置目录（Windows `%AppData%\ncreamer`、macOS `~/Library/Application Support/ncreamer`、Linux `~/.config/ncreamer`），所以程序装在只读目录（`/opt`、`.app`、`Program Files`）也能正常保存。CLI 默认把撤销日志写在当前目录的 `.ncreamer-journal.json`，用 `-journal` 可以改到别处；它不读 GUI 的设置。
 
 ### 从源码构建
 
@@ -133,7 +154,7 @@ cd gui && go build .                        # GUI(纯 Go,无 cgo)
 ```
 
 > 命令行程序叫 `ncreamer`，界面程序叫 `ncreamer-gui`。
-> 仓库名与 Go 模块名也都是 `ncreamer`——原来叫 `reamer`，重名风险太大，改名时一并处理了。
+> Go 模块名是 `ncreamer`，GitHub 仓库名是 `New-Century-Renamer`——项目原来叫 `reamer`，重名风险太大，改名时一并处理了。
 
 或者用自带脚本一次出全套（Windows PowerShell）：
 
