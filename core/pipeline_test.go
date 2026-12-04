@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -226,6 +227,101 @@ func TestPreflightExistingTarget(t *testing.T) {
 	plan := runRules(t, []string{"replace=a,taken"}, []string{filepath.Join(dir, "a.txt")})
 	if plan[0].Err == nil || !strings.Contains(plan[0].Err.Error(), "已存在") {
 		t.Fatalf("expected exists flag, got %+v", plan[0])
+	}
+}
+
+// Windows/macOS 的文件系统折叠大小写:两个不同源文件改到只差大小写的
+// 目标时,预览必须当场标红,而不是两行全绿、执行时才撞车。
+func TestPreflightCaseFoldTargets(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"one.txt", "two.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := []RenameOp{
+		{Dir: dir, OldName: "one.txt", NewName: "Same.txt"},
+		{Dir: dir, OldName: "two.txt", NewName: "same.txt"},
+	}
+	preflight(plan)
+	ci := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	for _, op := range plan {
+		if ci && op.Err == nil {
+			t.Fatalf("%s: 大小写不敏感平台应把 Same.txt / same.txt 判成同一个目标", op.NewName)
+		}
+		if !ci && op.Err != nil {
+			t.Fatalf("Linux 上两者是不同文件,不该报错: %v", op.Err)
+		}
+	}
+}
+
+// 单看文件名合法不代表整条路径能用:目录本身够深时,预览必须提前拦下来。
+func TestPreflightRejectsTooLongFullPath(t *testing.T) {
+	base := t.TempDir()
+	// Windows:目录 + 名字超过 259 个字符;其它平台这个长度仍然合法。
+	deepDir := filepath.Join(base, strings.Repeat("d", 200), strings.Repeat("e", 100))
+	plan := []RenameOp{{Dir: deepDir, OldName: "a.txt", NewName: "b.txt"}}
+	preflight(plan)
+	if runtime.GOOS == "windows" {
+		if plan[0].Err == nil || !strings.Contains(plan[0].Err.Error(), "路径太长") {
+			t.Fatalf("Windows 上应拦下超长整路径, got %+v", plan[0])
+		}
+	} else if plan[0].Err != nil {
+		t.Fatalf("300 字符的路径在 %s 上仍合法,不该报错: %v", runtime.GOOS, plan[0].Err)
+	}
+
+	// 任何平台都不该放过真正超限的路径。
+	huge := []RenameOp{{Dir: filepath.Join(base, strings.Repeat("x", 5000)), OldName: "a.txt", NewName: "b.txt"}}
+	preflight(huge)
+	if huge[0].Err == nil || !strings.Contains(huge[0].Err.Error(), "路径太长") {
+		t.Fatalf("5000 字符的路径应被拦下, got %+v", huge[0])
+	}
+}
+
+// a→b、b→c 这种链式改名:b 还在,但它是本批另一条要腾出来的名字。
+// 文案要说清是"批内顺序",不能让用户去外面找一个不存在的同名文件。
+func TestPreflightChainConflictMessage(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := []RenameOp{
+		{Dir: dir, OldName: "a.txt", NewName: "b.txt"},
+		{Dir: dir, OldName: "b.txt", NewName: "c.txt"},
+	}
+	preflight(plan)
+	if plan[0].Err == nil || !strings.Contains(plan[0].Err.Error(), "批内顺序冲突") {
+		t.Fatalf("a→b 应报批内顺序冲突, got %v", plan[0].Err)
+	}
+	if plan[1].Err != nil {
+		t.Fatalf("b→c 不该报错: %v", plan[1].Err)
+	}
+
+	// 真正的磁盘外部同名文件仍用原来的文案,别被链式判断吞掉。
+	if err := os.WriteFile(filepath.Join(dir, "taken.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := []RenameOp{{Dir: dir, OldName: "a.txt", NewName: "taken.txt"}}
+	preflight(outside)
+	if outside[0].Err == nil || !strings.Contains(outside[0].Err.Error(), "已存在") {
+		t.Fatalf("外部同名文件应报已存在, got %v", outside[0].Err)
+	}
+	if strings.Contains(outside[0].Err.Error(), "批内顺序") {
+		t.Fatalf("外部冲突不该被说成批内冲突: %v", outside[0].Err)
+	}
+
+	// 交换 a↔b:两条都指向对方正在占用的名字,都拦下,谁都不动。
+	swap := []RenameOp{
+		{Dir: dir, OldName: "a.txt", NewName: "b.txt"},
+		{Dir: dir, OldName: "b.txt", NewName: "a.txt"},
+	}
+	preflight(swap)
+	for _, op := range swap {
+		if op.Err == nil {
+			t.Fatalf("交换改名应全部拦下: %+v", op)
+		}
 	}
 }
 

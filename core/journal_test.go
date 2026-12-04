@@ -294,6 +294,137 @@ func TestUndoIgnoresPartialLeftoverOfFinishedBatch(t *testing.T) {
 	}
 }
 
+// 撤销过的记录(applied:false)不能证明"这一批已经落盘"。把同一对名字再
+// 改一次、中途崩溃时,.partial 必须被当成待撤销的一批保留下来并能退回去,
+// 而不是当成上一批的残留删掉——那会让"改名→撤销→再改名+崩溃"这一串
+// 操作把磁盘状态变成不可撤销。
+func TestUndoDoesNotDropPartialWhenMainHasRevertedSameTriple(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+	oldPath := filepath.Join(dir, "a.txt")
+	newPath := filepath.Join(dir, "b.txt")
+
+	// 第一批:改名成功,主日志记一条 applied:true。
+	if err := os.WriteFile(oldPath, []byte("FIRST"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := []RenameOp{{Dir: dir, OldName: "a.txt", NewName: "b.txt"}}
+	if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := JournalCount(journal); n != 1 {
+		t.Fatalf("第一批后应有 1 条可撤销记录, got %d", n)
+	}
+
+	// 撤销:文件退回旧名,主日志留下同一个三元组,但 applied:false。
+	if _, err := UndoJournalReport(journal); err != nil {
+		t.Fatal(err)
+	}
+	if n := JournalCount(journal); n != 0 {
+		t.Fatalf("撤销后不该还有可撤销记录, got %d", n)
+	}
+	raw, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"applied":true`) {
+		t.Fatalf("撤销后主日志不该留下 applied:true:\n%s", raw)
+	}
+
+	// 第二批:把同一个 a.txt 再改成 b.txt(内容不同 → 指纹也不同),
+	// 只写下 .partial 就"崩溃"——主日志还停在上一批的 applied:false。
+	if err := os.WriteFile(oldPath, []byte("SECOND"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(oldPath, newPath); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := fingerprintFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := RenameOp{Dir: dir, OldName: "a.txt", NewName: "b.txt", Applied: true, FP: &fp}
+	if err := appendJournalOp(journal, op); err != nil {
+		t.Fatal(err)
+	}
+
+	// 关键断言:.partial 不能被当成"上一批已完成"删掉。
+	top, fromPartial, err := readTopJournal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fromPartial {
+		t.Fatal("崩溃留下的 .partial 应被当成待撤销的一批")
+	}
+	if len(top.Renames) != 1 || !top.Renames[0].Applied {
+		t.Fatalf("待撤销记录不对: %+v", top.Renames)
+	}
+	if _, err := os.Stat(journalPartialPath(journal)); err != nil {
+		t.Fatalf(".partial 被误删了: %v", err)
+	}
+	if n := JournalCount(journal); n != 1 {
+		t.Fatalf("崩溃后应能撤销 1 个, got %d", n)
+	}
+
+	// 撤销必须真的把文件退回去,内容还是第二批的。
+	if err := UndoJournal(journal); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatalf("撤销后旧名不在: %v", err)
+	}
+	if string(b) != "SECOND" {
+		t.Fatalf("撤销后内容 = %q, 应为 SECOND", b)
+	}
+	if _, err := os.Stat(journalPartialPath(journal)); !os.IsNotExist(err) {
+		t.Fatalf("撤销完应清掉 .partial, err=%v", err)
+	}
+}
+
+// journalHasAll 的三条判据:主日志必须 applied:true、partial 的指纹必须
+// 能对上、旧版无指纹的 partial 退回三键比较。
+func TestJournalHasAllRequiresAppliedAndFingerprint(t *testing.T) {
+	fp1 := &Fingerprint{Size: 1, Hash: "aaa"}
+	fp2 := &Fingerprint{Size: 2, Hash: "bbb"}
+	main := []RenameOp{{Dir: "d", OldName: "a", NewName: "b", Applied: true, FP: fp1}}
+	partial := []RenameOp{{Dir: "d", OldName: "a", NewName: "b", Applied: true, FP: fp1}}
+	if !journalHasAll(main, partial) {
+		t.Fatal("同三元组 + 同指纹应算已完成")
+	}
+
+	partial[0].FP = fp2
+	if journalHasAll(main, partial) {
+		t.Fatal("指纹不同是另一批改名,不能算已完成")
+	}
+
+	partial[0].FP = fp1
+	main[0].Applied = false
+	if journalHasAll(main, partial) {
+		t.Fatal("主日志里撤销过的记录不能算已完成")
+	}
+
+	main[0].Applied = true
+	main[0].FP = nil
+	if journalHasAll(main, partial) {
+		t.Fatal("主日志没有指纹、partial 有指纹时不能算已完成")
+	}
+
+	// 旧版 partial 没有指纹:保留原来的三键比较,不然升级后第一次崩溃
+	// 就会因为"主日志没指纹"而把已完成的一批重放一遍。
+	partial[0].FP = nil
+	main[0].FP = nil
+	if !journalHasAll(main, partial) {
+		t.Fatal("两边都无指纹时应按三键比较")
+	}
+
+	// partial 里 applied:false 的条目没有撤销价值,不该影响判断。
+	partial[0].Applied = false
+	if journalHasAll(main, partial) {
+		t.Fatal("全部 applied:false 的 partial 不构成一个已完成批")
+	}
+}
+
 // 日志写入必须是原子替换:中途不留半截文件,也不留临时文件。
 func TestJournalWriteLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
