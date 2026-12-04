@@ -235,9 +235,9 @@ func (a *app) applyFlow(f flow, replace bool) {
 		a.confirmAt = time.Now()
 		go func(at time.Time) {
 			time.Sleep(3*time.Second + 100*time.Millisecond)
-			if a.confirmAt.Equal(at) {
-				a.update()
-			}
+			// 只排重画:是否过期由这一帧的 confirmStale 在 UI 线程上判断,
+			// 后台读 a.confirmAt 就是一条 DATA RACE。
+			a.update()
 		}(a.confirmAt)
 		a.update()
 		return

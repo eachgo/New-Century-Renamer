@@ -20,6 +20,25 @@ type RenameOp struct {
 	Err     error  `json:"-"`
 	ErrText string `json:"error,omitempty"`
 	Applied bool   `json:"applied,omitempty"`
+	// FP is the identity of the file this rename produced. Undo compares it
+	// before moving anything back; entries from older journals have none and
+	// are handled more conservatively (see UndoJournalReport).
+	FP *Fingerprint `json:"fp,omitempty"`
+}
+
+// absDir makes a directory absolute so a journal written by one working
+// directory stays valid when undo runs from another. The journal used to keep
+// whatever the caller passed; "w1" then resolved against a different CWD at
+// undo time and renamed an unrelated file.
+func absDir(dir string) string {
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	return abs
 }
 
 // RunPipeline applies the rule chain to every file, gathering errors
@@ -63,7 +82,7 @@ func RunPipelineProgressCtx(runCtx context.Context, rules []Rule, files []string
 
 	for i, f := range files {
 		dir, name := filepath.Split(f)
-		dir = filepath.Clean(dir)
+		dir = absDir(dir)
 		op := RenameOp{Dir: dir, OldName: name}
 		cur := name
 		ctx := &Ctx{
@@ -150,7 +169,7 @@ func AICallCount(rules []Rule, files []string) int {
 	n := 0
 	for _, f := range files {
 		dir, name := filepath.Split(f)
-		dir = filepath.Clean(dir)
+		dir = absDir(dir)
 		if _, needsAI := analyze(rules, name); !needsAI {
 			continue
 		}
@@ -188,7 +207,7 @@ func prefetchAIProgressCtx(runCtx context.Context, rules []Rule, files []string,
 	var jobs []job
 	for _, f := range files {
 		dir, name := filepath.Split(f)
-		dir = filepath.Clean(dir)
+		dir = absDir(dir)
 		if _, needsAI := analyze(rules, name); !needsAI {
 			continue
 		}
@@ -280,8 +299,8 @@ func prefetchAIProgressCtx(runCtx context.Context, rules []Rule, files []string,
 // NCREAMER_AI_CONCURRENCY, then the default. Cloud APIs rate-limit hard (use 1);
 // a local model often serializes anyway, so 1~2 may beat a wide fan-out.
 func AIConcurrency() int {
-	if aiConcurrencyOverride > 0 {
-		return aiConcurrencyOverride
+	if n := aiConcurrencySetting(); n > 0 {
+		return n
 	}
 	if s := os.Getenv("NCREAMER_AI_CONCURRENCY"); s != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
@@ -499,11 +518,15 @@ func ApplyPlanProgress(plan []RenameOp, journal string, progress func(done, tota
 func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total int)) (ApplyReport, error) {
 	var rep ApplyReport
 	var ops []RenameOp
+	journaling := journal != ""
 	for i := range plan {
 		if progress != nil {
 			progress(i, len(plan))
 		}
 		op := &plan[i]
+		// 目录写成绝对路径:撤销时从哪个工作目录启动都还原到同一个地方。
+		// 旧版日志里的相对 dir 仍按老办法解析(见 UndoJournalReport)。
+		op.Dir = absDir(op.Dir)
 		// Applied 说的是"这一轮真的把它改了",不是"以前改过"。不清的话,
 		// 上一轮成功、这一轮被跳过或失败的项会同时带着 Applied=true 和
 		// Err!=nil,界面按 Applied 优先统计就把它算进"成功",而行里写着
@@ -547,10 +570,22 @@ func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total 
 			rep.Failed++
 			continue
 		}
+		if fp, err := fingerprintFile(new); err == nil {
+			op.FP = &fp
+		}
 		op.Applied = true
 		rep.Renamed++
 		ops = append(ops, *op)
 		fmt.Printf("* %s => %s\n", old, op.NewName)
+		// 每成功一个就先写一条增量日志。整批日志要到循环结束才写,程序
+		// 中途被杀时这几个文件否则就再没有可撤销的记录了。
+		if journaling {
+			if err := appendJournalOp(journal, *op); err != nil {
+				op.Err = fmt.Errorf("撤销日志写不进去，已停止后续更名：%w", err)
+				op.ErrText = op.Err.Error()
+				return rep, op.Err
+			}
+		}
 	}
 	if progress != nil {
 		progress(len(plan), len(plan))
@@ -560,7 +595,16 @@ func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total 
 	if len(ops) == 0 {
 		return rep, nil
 	}
-	return rep, WriteJournal(journal, ops)
+	if !journaling {
+		return rep, nil
+	}
+	if err := WriteJournal(journal, ops); err != nil {
+		return rep, err
+	}
+	// 整批日志已经完整落盘,增量记录可以退了。删不掉也不影响正确性:
+	// readTopJournal 会发现它是主日志的子集,直接忽略并清理。
+	_ = os.Remove(journalPartialPath(journal))
+	return rep, nil
 }
 
 // samePathAsSource reports whether dir/newName is the very file at
@@ -585,13 +629,38 @@ func rename(old, new string, self bool) error {
 	if !self {
 		return os.Rename(old, new)
 	}
-	tmp := new + ".ncreamer-tmp"
+	// 不再无条件覆盖 new+".ncreamer-tmp":那个名字可能正好是用户的文件。
+	// 换成一个确定不存在的名字;全都撞上就报错,让调用方看到而不是悄悄
+	// 吃掉别人的文件。
+	tmp, err := freeTempName(new)
+	if err != nil {
+		return err
+	}
 	if err := os.Rename(old, tmp); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, new); err != nil {
-		os.Rename(tmp, old) // 尽量还原
+		// 尽量还原。但要还原到 old 也得先确认它此刻是空的:否则另一次
+		// 改名(或用户)刚占了它,这里再覆盖一次就是第二个数据丢失点。
+		if _, statErr := os.Lstat(old); statErr != nil {
+			os.Rename(tmp, old)
+		} else {
+			return fmt.Errorf("%w（文件现在叫 %s）", err, tmp)
+		}
 		return err
 	}
 	return nil
+}
+
+// freeTempName returns a name next to target that does not exist yet. The
+// suffix is ours, but the directory is the user's: any candidate can already
+// be a real file.
+func freeTempName(target string) (string, error) {
+	for i := 0; i < 100; i++ {
+		name := fmt.Sprintf("%s.ncreamer-tmp-%d", target, i)
+		if _, err := os.Lstat(name); os.IsNotExist(err) {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("找不到可用的中转文件名（%s.ncreamer-tmp-* 都已被占用）", target)
 }

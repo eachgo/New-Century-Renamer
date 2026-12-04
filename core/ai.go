@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,11 +25,22 @@ import (
 
 // settings can override the environment (SetAIConfig), so the GUI's
 // settings dialog works without requiring env vars.
-var aiOverrideBase, aiOverrideKey, aiOverrideModel string
+//
+// These are read by every AI worker goroutine (a batch runs several at once)
+// and written by the settings dialog, so they live behind one lock.
+var (
+	aiCfgMu                                        sync.RWMutex
+	aiOverrideBase, aiOverrideKey, aiOverrideModel string
+	aiTimeoutOverride                              int
+	aiConcurrencyOverride                          int
+	aiPromptOverride                               string
+)
 
 // SetAIConfig overrides the NCREAMER_AI_* environment variables. Empty
 // fields fall back to the environment.
 func SetAIConfig(base, key, model string) {
+	aiCfgMu.Lock()
+	defer aiCfgMu.Unlock()
 	aiOverrideBase, aiOverrideKey, aiOverrideModel = base, key, model
 }
 
@@ -44,7 +56,9 @@ const (
 )
 
 func aiConfig() (base, key, model string, ok bool) {
+	aiCfgMu.RLock()
 	base, key, model = aiOverrideBase, aiOverrideKey, aiOverrideModel
+	aiCfgMu.RUnlock()
 	if base == "" {
 		base = os.Getenv("NCREAMER_AI_BASE")
 	}
@@ -73,12 +87,11 @@ const DefaultAITimeoutSeconds = 300
 
 const defaultAITimeout = DefaultAITimeoutSeconds * time.Second
 
-// aiTimeoutOverride is set by the GUI settings dialog (seconds); 0 means unset.
-var aiTimeoutOverride int
-
 // SetAITimeout lets the GUI override the wait time without env vars.
 // Zero or negative restores the default/env behavior.
 func SetAITimeout(seconds int) {
+	aiCfgMu.Lock()
+	defer aiCfgMu.Unlock()
 	if seconds > 0 {
 		aiTimeoutOverride = seconds
 	} else {
@@ -87,8 +100,11 @@ func SetAITimeout(seconds int) {
 }
 
 func aiTimeout() time.Duration {
-	if aiTimeoutOverride > 0 {
-		return time.Duration(aiTimeoutOverride) * time.Second
+	aiCfgMu.RLock()
+	override := aiTimeoutOverride
+	aiCfgMu.RUnlock()
+	if override > 0 {
+		return time.Duration(override) * time.Second
 	}
 	if s := os.Getenv("NCREAMER_AI_TIMEOUT"); s != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
@@ -172,14 +188,13 @@ func isFatalAIError(err error) bool {
 	return false
 }
 
-// aiConcurrencyOverride is set by the GUI settings dialog; 0 means unset.
-var aiConcurrencyOverride int
-
 // SetAIConcurrency lets the GUI pick how many model requests run in parallel
 // without env vars. 0 restores env/default behavior. Cloud APIs rate-limit
 // aggressively, so callers often want 1; a local model may be fastest at 1~2
 // because it serializes generation anyway.
 func SetAIConcurrency(n int) {
+	aiCfgMu.Lock()
+	defer aiCfgMu.Unlock()
 	if n > 0 {
 		aiConcurrencyOverride = n
 	} else {
@@ -187,27 +202,38 @@ func SetAIConcurrency(n int) {
 	}
 }
 
+// aiConcurrencySetting is the GUI override; 0 means "not set".
+func aiConcurrencySetting() int {
+	aiCfgMu.RLock()
+	defer aiCfgMu.RUnlock()
+	return aiConcurrencyOverride
+}
+
 // defaultAIPrompt is the built-in instruction used when the user has not saved
 // their own. The GUI settings dialog can persist a replacement.
 const defaultAIPrompt = "根据文件内容起一个简短的名字"
 
-// aiPromptOverride is the user-saved default prompt (GUI settings); empty
-// means use the built-in default.
-var aiPromptOverride string
-
 // SetDefaultAIPrompt saves the user's preferred prompt for new "AI 按内容命名"
 // steps. Empty restores the built-in default.
 func SetDefaultAIPrompt(s string) {
+	aiCfgMu.Lock()
+	defer aiCfgMu.Unlock()
 	aiPromptOverride = strings.TrimSpace(s)
 }
 
 // DefaultAIPrompt returns the instruction a fresh "AI 按内容命名" step should
 // carry: the user's saved prompt, or the built-in default.
 func DefaultAIPrompt() string {
-	if p := strings.TrimSpace(aiPromptOverride); p != "" {
+	if p := savedAIPrompt(); p != "" {
 		return p
 	}
 	return defaultAIPrompt
+}
+
+func savedAIPrompt() string {
+	aiCfgMu.RLock()
+	defer aiCfgMu.RUnlock()
+	return strings.TrimSpace(aiPromptOverride)
 }
 
 // aiSystemPrompt builds the system message. The core contract (only output the
@@ -216,7 +242,7 @@ func DefaultAIPrompt() string {
 // the model still gets the hard constraints it must not break.
 func aiSystemPrompt() string {
 	base := "你是文件更名助手。根据用户给出的文件名、类型、内容片段和指示，只输出一个适合用作文件名的简短文本片段（不要引号、不要解释、不要文件扩展名、不要换行，保留关键信息，可用中文）。"
-	if p := strings.TrimSpace(aiPromptOverride); p != "" {
+	if p := savedAIPrompt(); p != "" {
 		base += "用户另有要求，须优先遵守：" + p
 	}
 	return base

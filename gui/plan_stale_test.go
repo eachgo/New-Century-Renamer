@@ -163,8 +163,8 @@ func TestNoAIStepNeverStale(t *testing.T) {
 // 若被判过期,含 AI 步骤的人导入完就点不了执行,而那正是他最需要执行
 // 的时刻(表格都改好了)。
 //
-// 这条还守着一个顺序坑:planFiles 必须记"导入之后"的文件数。写在重建
-// a.files 之前的话,记的是导入前的数量,一进来就被判成过期。
+// 这条还守着一个顺序坑:计划的快照必须记"导入之后"的清单。写在重建
+// a.files 之前的话,记的是导入前的清单,一进来就被判成过期。
 func TestImportedPlanIsNotStale(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "a.mp3")
@@ -190,7 +190,7 @@ func TestImportedPlanIsNotStale(t *testing.T) {
 		t.Fatalf("导入后应有 1 行 1 个文件,实测 plan=%d files=%d", len(plan), len(a.files))
 	}
 	if a.planStale() {
-		t.Fatalf("刚导入的计划被判成过期(planSpec=%q specKey=%q planFiles=%d files=%d)",
-			a.planSpec, a.specKey(), a.planFiles, len(a.files))
+		t.Fatalf("刚导入的计划被判成过期(planSpec=%q specKey=%q planGen=%d filesGen=%d files=%d)",
+			a.planSpec, a.specKey(), a.planGen, a.filesGen, len(a.files))
 	}
 }

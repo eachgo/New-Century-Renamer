@@ -51,7 +51,9 @@ jobs:
       - name: 格式检查
         if: runner.os == 'Linux'
         run: |
-          unformatted="$(gofmt -l . 2>/dev/null | grep -v '^gui/' || true)"
+          # gui/ 也在检查范围内:它以前被 grep -v 豁免,于是那边的格式
+          # 一直没人管。两个模块同一套标准。
+          unformatted="$(gofmt -l . 2>/dev/null || true)"
           if [ -n "$unformatted" ]; then
             echo "以下文件未 gofmt:"
             echo "$unformatted"
@@ -73,6 +75,17 @@ jobs:
         working-directory: gui
         run: go build .
 
+      # gui 是独立模块:根目录的 go vet ./... 走不到它。
+      - name: go vet (gui)
+        working-directory: gui
+        run: go vet ./...
+
+      # mygo 自己的静态检查:框架的用法错误(例如把不可变状态写到主线程
+      # 之外)只有它能看出来,go vet 看不见。
+      - name: mygo vet (gui)
+        working-directory: gui
+        run: go tool mygo vet .
+
       # 端到端测试(TestE2E*)以前要读 testfile/ 里的真实音频/PDF,那个目录
       # 约 200MB、不入库,于是这里 -skip '^TestE2E' —— 六个端到端测试在 CI
       # 上从来没跑过,测试绿只是因为它们被跳过了。现在 resetCopy 在没有
@@ -80,3 +93,9 @@ jobs:
       - name: 测试 GUI(无头 + 端到端)
         working-directory: gui
         run: go test . -count=1
+
+      # 竞态:后台任务(联网命名、执行、撤销)与界面同时读写 app 状态
+      # 是这类程序最典型的崩法,而它在 -count=1 的常规测试里完全看不出来。
+      - name: 测试 GUI(-race)
+        working-directory: gui
+        run: go test -race . -count=1

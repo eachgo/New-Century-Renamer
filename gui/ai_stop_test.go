@@ -108,13 +108,8 @@ func TestStopCancelsInFlightAIRequests(t *testing.T) {
 		t.Fatalf("点击停止: %v", err)
 	}
 	// 三个请求各要 1.5 秒，取消之后应当在一秒内收尾。
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if !a.busyAI && !a.busy {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// 收尾(复位 busy)发生在 UI 线程上,所以要泵帧,不能干等。
+	pumpUntil(tt, 2*time.Second, func() bool { return !a.busyAI && !a.busy })
 	if a.busyAI || a.busy {
 		t.Fatalf("停止后仍然停在忙碌态(等了 %v)", time.Since(start))
 	}
@@ -138,10 +133,7 @@ func TestStopDoesNotLookLikeAnError(t *testing.T) {
 	if err := tt.Click("停止"); err != nil {
 		t.Fatalf("点击停止: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && a.busy {
-		time.Sleep(20 * time.Millisecond)
-	}
+	pumpUntil(tt, 2*time.Second, func() bool { return !a.busy })
 	tt.Frame()
 
 	texts := strings.Join(tt.Texts(), "\n")
@@ -170,10 +162,7 @@ func TestStopKeepsNamesAlreadyComputed(t *testing.T) {
 	if err := tt.Click("停止"); err != nil {
 		t.Fatalf("点击停止: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && a.busy {
-		time.Sleep(20 * time.Millisecond)
-	}
+	pumpUntil(tt, 2*time.Second, func() bool { return !a.busy })
 
 	// 这一轮一个名字都没算出来（请求还在飞），但计划必须已经落地：
 	// 停在"没有任何计划"上，用户点执行时会发现无事可做却不知道为什么。

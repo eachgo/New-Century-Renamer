@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"math"
@@ -49,7 +51,10 @@ type app struct {
 	busy      bool
 	busyAI    bool      // busy because an AI (network) call is in flight — show spinner
 	busyStart time.Time // when the current busy op began (for the elapsed timer)
-	applied   bool      // true after 执行/撤销, until steps or files change
+	// applying 是"这一批已经在改磁盘了"。busy 会在收尾时先落下,而那时
+	// 结果还没合并回 a.ops;两道闸分开,连按执行不会挤进这个窗口。
+	applying bool
+	applied  bool // true after 执行/撤销, until steps or files change
 	// appliedAt/appliedCount 是"刚才这一批"的时间与成功数,执行完的横幅用它。
 	// 一个 applied 布尔量说明不了"什么时候改了哪一批"。
 	appliedAt    time.Time
@@ -63,6 +68,13 @@ type app struct {
 	aiMu    sync.Mutex
 	aiDone  int
 	aiTotal int
+	// uiMu 保护 uiQueue:后台工作只把"结果怎么落到界面上"这个闭包排队,
+	// 真正改 a.* 的是 UI 线程。mygo 的 Window.Update 就是干这个的,但
+	// headless 测试里没有窗口(a.win == nil),由 view() 每帧开头自己排空。
+	uiMu    sync.Mutex
+	uiQueue []func()
+	// dropMu 保护 pendingDrop:OnOpenFile 可能从别的 goroutine 送来路径。
+	dropMu sync.Mutex
 	// flashUntil 是"刚改名的那几行"高亮结束的时刻。执行成功是当天最重要
 	// 的事,却只有一个静态的结果词——让改过的行亮一下再淡出,是唯一一处
 	// 值得动的动效。
@@ -88,10 +100,13 @@ type app struct {
 	// 以 errAICanceled 结束,但底栏不该把整批文件标成红字:用户自己
 	// 按的停止,不是接口坏了。
 	aiStopped bool
-	// planFiles 是算计划时的文件数。计划是按"这些文件"算出来的:含 AI 时
-	// 加入新文件不会自动重算,计划就只覆盖老的那几个,而列表里已经多了
-	// 一行没有新名字的文件。空串/零值表示"还没有计划",不算过期。
-	planFiles int
+	// planGen/planKey 是"算出现在这份 a.ops 时,文件清单是什么样":
+	// filesGen 在清单任何变化(增删、重排、等量替换)时自增,planKey 是
+	// 有序路径的摘要。只比"步骤 + 文件数"会漏掉重排和等量替换——那两种
+	// 情况下旧计划会按新顺序落到别的文件上。
+	filesGen int
+	planGen  int
+	planKey  string
 
 	settings      Settings
 	settingsOpen  bool
@@ -249,6 +264,8 @@ type app struct {
 var dragOverProbe func() bool
 
 func (a *app) view(c *ui.Context) {
+	// 后台工作把结果排在这里:谁构建这一帧,谁就在 UI 线程上执行它们。
+	a.drainUI()
 	dt := a.currentTheme()
 	dark := a.isDark()
 	if dark {
@@ -293,11 +310,13 @@ func (a *app) view(c *ui.Context) {
 	if a.pendingSort {
 		a.pendingSort = false
 		sortFiles(a.files, a.sortBy, a.sortDesc)
+		a.bumpFiles()
 		a.preview()
 	}
 	if mv := a.pendingMove; mv != nil {
 		a.pendingMove = nil
 		a.files = moveFile(a.files, mv[0], mv[1])
+		a.bumpFiles()
 		a.preview()
 	}
 	// live preview on any change (AI steps need the explicit button)
@@ -336,7 +355,7 @@ func (a *app) view(c *ui.Context) {
 	// 注意不能用 PassThrough:那样它根本不进 rt.hits,也就永远不是落点。
 	root := ui.Column(c).Fill().Background(pt.base)
 	if paths := root.DroppedFiles(); len(paths) > 0 {
-		a.pendingDrop = append(a.pendingDrop, paths...)
+		a.queueDrop(paths...)
 	}
 	a.dragOver = root.FileDragOver()
 	if dragOverProbe != nil && dragOverProbe() {
@@ -523,7 +542,7 @@ func (a *app) statusBar(c *ui.Context) {
 			confirm.Children(func() { ui.Text(c, label).SingleLine() })
 			if confirm.Clicked() {
 				a.dropConfirm()
-				go a.undo()
+				a.startUndo()
 			}
 		} else {
 			undoLabel := "撤销上次"
@@ -579,7 +598,7 @@ func (a *app) statusBar(c *ui.Context) {
 			confirm.Children(func() { ui.Text(c, "确认执行?").SingleLine() })
 			if confirm.Clicked() {
 				a.dropConfirm()
-				go a.apply()
+				a.startApply()
 			}
 		} else {
 			applyBtn := primaryButton(c, "执行更名", applyEnabled).Tooltip(shortcutTip("Ctrl+Enter"))
@@ -1823,6 +1842,10 @@ func (a *app) undoClear() {
 	a.clearedSort, a.clearedDesc = "", false
 	a.clearedAt = time.Time{}
 	a.fileSel = -1
+	// 恢复的是整份旧清单,计划也一起回来:代际号与路径摘要按恢复后的
+	// 清单重新记,不然刚恢复完就显示"计划已过期"。
+	a.bumpFiles()
+	a.storePlan(a.ops, a.snapshotPlan())
 	a.assignExtColors(a.currentTheme())
 	a.status = fmt.Sprintf("已恢复 %d 个文件", n)
 	a.update()
@@ -1845,12 +1868,11 @@ func (a *app) dropClearUndo() {
 
 // scheduleClearExpiry 排一次重画,让"已清空"的撤回条到点自己消失。
 func (a *app) scheduleClearExpiry() {
-	at := a.clearedAt
 	go func() {
 		time.Sleep(undoDeleteWindow + 100*time.Millisecond)
-		if a.clearedAt.Equal(at) {
-			a.update()
-		}
+		// 只排一次重画;清空提示是否过期由那一帧的 clearUndoExpired
+		// 在 UI 线程上判断,不在这里读 a.clearedAt。
+		a.update()
 	}()
 }
 
@@ -1868,16 +1890,13 @@ func (a *app) undoDeleteExpired() bool {
 
 // scheduleUndoExpiry 排一次重画,让撤回条到点自己消失。
 func (a *app) scheduleUndoExpiry() {
-	last, ok := a.lastStepUndo()
-	if !ok {
+	if _, ok := a.lastStepUndo(); !ok {
 		return
 	}
-	at := last.at
 	go func() {
 		time.Sleep(undoDeleteWindow + 100*time.Millisecond)
-		if cur, still := a.lastStepUndo(); still && cur.at.Equal(at) {
-			a.update()
-		}
+		// 同上:排一帧,过期判断留在 UI 线程。
+		a.update()
 	}()
 }
 
@@ -1909,6 +1928,8 @@ func (a *app) removeFile(i int) {
 	if i < len(a.ops) {
 		a.ops = append(a.ops[:i], a.ops[i+1:]...)
 	}
+	// 少了一行,后面每一行的座位都往前挪了:旧计划从这里开始整体错位。
+	a.bumpFiles()
 	// 选中位置跟着收缩,别指到不存在的行上
 	if n := len(buildRows(a.files)); a.fileSel >= n {
 		a.fileSel = n - 1
@@ -1916,6 +1937,7 @@ func (a *app) removeFile(i int) {
 	a.applied, a.appliedAt, a.appliedCount = false, time.Time{}, 0
 	if len(a.files) == 0 {
 		a.ops = nil
+		a.storePlan(nil, a.snapshotPlan())
 		a.status = ""
 		return
 	}
@@ -2034,7 +2056,7 @@ func (a *app) dropZone(c *ui.Context, availW float32) {
 	if paths := zone.DroppedFiles(); len(paths) > 0 {
 		// 拖放是在构建这一帧的途中发现的,当场 append 会让正在逐行构建的
 		// 列表长度对不上,所以排到下一帧开头再加。
-		a.pendingDrop = append(a.pendingDrop, paths...)
+		a.queueDrop(paths...)
 	}
 	over := zone.FileDragOver() || a.dragOver
 	// 平时留一圈透明边框:尺寸按 border box 算,边框一直占着那 1px,
@@ -2075,13 +2097,13 @@ func (a *app) dropZone(c *ui.Context, availW float32) {
 			}
 			add.Children(func() { ui.Text(c, "添加文件…").FontSize(14).SingleLine() })
 			if add.Clicked() {
-				go a.addFilesDialog()
+				a.startAddFilesDialog()
 			}
 			if !narrow {
 				// 拖文件夹能成,挑文件夹却只能挑文件,那条路等于没走通。
 				folder := frameButton(c, "添加文件夹…", true)
 				if folder.Clicked() {
-					go a.addFolderDialog()
+					a.startAddFolderDialog()
 				}
 			}
 		})
@@ -2166,7 +2188,7 @@ func (a *app) filesView(c *ui.Context) {
 				})
 				addBtn := tonalButton(c, "添加文件…", true).Tooltip(shortcutTip("Ctrl+O"))
 				if addBtn.Clicked() {
-					go a.addFilesDialog()
+					a.startAddFilesDialog()
 				}
 				// 按钮只说"清单",不说"CSV":用户不知道 CSV 里存了什么,
 				// 更不知道它为什么能救回被改乱的名字。解释放进 Tooltip,
@@ -2175,14 +2197,14 @@ func (a *app) filesView(c *ui.Context) {
 					"把这一批文件导出成一张表：每行有文件指纹（sha256）、所在文件夹、现在的名字、想改成的新名字。\n" +
 						"在 Excel 里改 new_name 列，再点「导入清单」——因为带指纹，文件就算已经被改过名，也能对回自己那一行。")
 				if expBtn.Clicked() {
-					go a.exportCSV()
+					a.startExportCSV()
 				}
 				// 导入CSV 原来在左栏"高级"组里,可它作用于文件清单——和导出
 				// 是同一件事的两头,被拆到两个栏里谁也找不到另一半。
 				impBtn := tonalButton(c, "导入清单…", !a.busy).Tooltip(
 					"读回改好的清单，按每行的 sha256 找文件：文件被改过名也找得到；内容被改过会标成「有问题」，不会硬改。")
 				if impBtn.Clicked() {
-					go a.importCSV()
+					a.startImportCSV()
 				}
 				if a.confirmClear && a.confirmStale() {
 					a.dropConfirm() // 挂太久:当用户改主意,收回确认态
@@ -2204,6 +2226,8 @@ func (a *app) filesView(c *ui.Context) {
 						a.clearedAt = time.Now()
 						a.files, a.ops, a.applied = nil, nil, false
 						a.appliedAt, a.appliedCount = time.Time{}, 0
+						a.bumpFiles()
+						a.storePlan(nil, a.snapshotPlan())
 						// 序号从 #1 重新开始,排序回到"添加顺序":清空之后
 						// 还留着"按大小"的话,下一批文件一进来就莫名其妙
 						// 不是用户添加的顺序了。
@@ -2320,7 +2344,7 @@ func (a *app) filesView(c *ui.Context) {
 						confirm.Children(func() { ui.Text(c, label).SingleLine() })
 						if confirm.Clicked() {
 							a.dropConfirm()
-							go a.undo()
+							a.startUndo()
 						}
 					} else if outlinedButton(c, "撤销上次", !a.busy && a.journalExists()).Clicked() {
 						a.armConfirm("undo")
@@ -2747,14 +2771,17 @@ func (a *app) filesView(c *ui.Context) {
 // startFlash 让刚改名的行亮一下再淡出。界面只在有事件时重画,所以
 // 这里自己排几次重画——不排的话高亮会停在第一帧上永远不淡出。
 func (a *app) startFlash() {
-	a.flashUntil = time.Now().Add(flashDuration)
-	go func() {
-		for time.Now().Before(a.flashUntil) {
+	until := time.Now().Add(flashDuration)
+	a.flashUntil = until
+	// 结束时刻按值带进后台:worker 读 a.flashUntil 会与 UI 线程改它撞车,
+	// 而它需要的只是"什么时候停"。
+	go func(until time.Time) {
+		for time.Now().Before(until) {
 			time.Sleep(flashStep)
 			a.update()
 		}
 		a.update()
-	}()
+	}(until)
 }
 
 // flashAlpha 是这一帧高亮的强度:从 1 线性淡到 0,过了时间就是 0。
@@ -2953,6 +2980,116 @@ func (a *app) update() {
 	}
 }
 
+// onUI queues fn for the UI thread. The running app posts it through
+// Window.Update (and gets a frame); headless tests have no window and no main
+// loop, so view() drains the same queue when the test drives a frame.
+//
+// 这是"后台 goroutine 只交结果、不碰状态"的唯一出口:worker 里算完,
+// 把"怎么落到 a.* 上"这个闭包排进来,真正改字段的永远是构建这一帧的
+// 那个 goroutine。以前 apply/undo/preview 直接在 worker 里写 a.ops、
+// a.files、a.status,和 view 同帧读写,是老版本上百条 DATA RACE 的主源。
+func (a *app) onUI(fn func()) {
+	a.uiMu.Lock()
+	a.uiQueue = append(a.uiQueue, fn)
+	a.uiMu.Unlock()
+	a.update()
+}
+
+func (a *app) drainUI() {
+	for {
+		a.uiMu.Lock()
+		if len(a.uiQueue) == 0 {
+			a.uiMu.Unlock()
+			return
+		}
+		fn := a.uiQueue[0]
+		a.uiQueue[0] = nil
+		a.uiQueue = a.uiQueue[1:]
+		a.uiMu.Unlock()
+		fn()
+	}
+}
+
+// bumpFiles records that the file list changed in a way the current plan may
+// not describe (add, remove, reorder, replacement).
+func (a *app) bumpFiles() { a.filesGen++ }
+
+// paths snapshots the ordered file paths. Workers take this instead of
+// reaching into a.files, which belongs to the UI thread.
+func (a *app) paths() []string {
+	out := make([]string, len(a.files))
+	for i := range a.files {
+		out[i] = a.files[i].path
+	}
+	return out
+}
+
+// queueDrop appends paths that arrived from outside the UI thread
+// (OnOpenFile runs on whichever goroutine mygo dispatches it).
+func (a *app) queueDrop(paths ...string) {
+	if len(paths) == 0 {
+		return
+	}
+	a.dropMu.Lock()
+	a.pendingDrop = append(a.pendingDrop, paths...)
+	a.dropMu.Unlock()
+}
+
+func (a *app) takePendingDrop() []string {
+	a.dropMu.Lock()
+	defer a.dropMu.Unlock()
+	if len(a.pendingDrop) == 0 {
+		return nil
+	}
+	p := a.pendingDrop
+	a.pendingDrop = nil
+	return p
+}
+
+// planMatches reports whether the plan installed right now is still the one
+// a snapshot was taken from. Long jobs use it before writing their outcome
+// back: results computed for a different file list must not be installed.
+func (a *app) planMatches(snap planSnapshot) bool {
+	return a.planGen == snap.gen && a.planKey == snap.key
+}
+
+// filesMatch reports whether the file list is still the one a snapshot was
+// taken from, regardless of which plan is installed.
+func (a *app) filesMatch(snap planSnapshot) bool {
+	return a.filesGen == snap.gen && a.filesSignature() == snap.key
+}
+
+// filesSignature is a digest of the ordered path list. The plan gate compares
+// it with the one a plan was computed from, so a reorder with the same count —
+// or swapping one file for another — invalidates the old plan.
+func (a *app) filesSignature() string {
+	h := sha256.New()
+	for i := range a.files {
+		h.Write([]byte(a.files[i].path))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// planSnapshot is what a plan belongs to: the file-list generation and digest,
+// plus the step spec. It is captured when the computation starts, never when
+// it finishes, so a slow AI preview cannot label its result as "current".
+type planSnapshot struct {
+	gen  int
+	key  string
+	spec string
+}
+
+func (a *app) snapshotPlan() planSnapshot {
+	return planSnapshot{gen: a.filesGen, key: a.filesSignature(), spec: a.specKey()}
+}
+
+// storePlan installs a finished plan together with the snapshot it came from.
+func (a *app) storePlan(ops []core.RenameOp, snap planSnapshot) {
+	a.ops = ops
+	a.planGen, a.planKey, a.planSpec = snap.gen, snap.key, snap.spec
+}
+
 func (a *app) addPaths(paths []string) {
 	seen := map[string]bool{}
 	for i := range a.files {
@@ -2989,6 +3126,7 @@ func (a *app) addPaths(paths []string) {
 		expanded = append(expanded, entry{p, ""})
 	}
 	missing := 0
+	before := len(a.files)
 	for _, en := range expanded {
 		p := en.path
 		if st, err := os.Stat(p); err != nil || st.IsDir() {
@@ -3003,6 +3141,10 @@ func (a *app) addPaths(paths []string) {
 			fi.order = a.nextOrder
 			a.files = append(a.files, fi)
 		}
+	}
+	// 清单变长/换人:旧计划不再属于这份清单,代际号往前推一格。
+	if len(a.files) > before {
+		a.bumpFiles()
 	}
 	a.assignExtColors(a.currentTheme())
 	note := addPathsNote(subDirs, unreadable, missing)
@@ -3078,6 +3220,15 @@ func (a *app) addFilesDialog() {
 	})
 }
 
+// startAddFilesDialog 是窗口里的入口:对话框在后台开,状态回 UI 线程改。
+func (a *app) startAddFilesDialog() {
+	a.startPickAndAdd(mygo.OpenDialogOptions{
+		Parent:   a.win,
+		Title:    "选择要改名的文件",
+		Multiple: true,
+	})
+}
+
 // addFolderDialog 挑一个文件夹,把它直接里面的文件都加进来(按文件夹分组)。
 // 拖文件夹早就支持,可"挑"这条路以前只能挑文件——同一个能力两种入口,
 // 一种有、一种没有,用户只会觉得后者坏了。
@@ -3089,11 +3240,37 @@ func (a *app) addFolderDialog() {
 	})
 }
 
+func (a *app) startAddFolderDialog() {
+	a.startPickAndAdd(mygo.OpenDialogOptions{
+		Parent:    a.win,
+		Title:     "选择文件夹（加它直接里面的文件）",
+		Directory: true,
+	})
+}
+
 // pickAndAdd 是上面两个对话框的共同后半段:开对话框、加文件、收尾。
 func (a *app) pickAndAdd(opts mygo.OpenDialogOptions) {
 	a.busy = true
 	a.update()
 	paths, err := a.openDialog(opts)
+	a.finishPickAndAdd(paths, err)
+}
+
+// startPickAndAdd 把对话框挪到后台:原生对话框自己会泵消息,
+// 但 a.busy/a.status/a.files 只能在 UI 线程上写。
+func (a *app) startPickAndAdd(opts mygo.OpenDialogOptions) {
+	if a.busy {
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		paths, err := a.openDialog(opts)
+		a.onUI(func() { a.finishPickAndAdd(paths, err) })
+	}()
+}
+
+func (a *app) finishPickAndAdd(paths []string, err error) {
 	a.busy = false
 	if err != nil || len(paths) == 0 {
 		a.status = ""
@@ -3112,6 +3289,26 @@ func (a *app) exportCSV() {
 		Title:       "导出清单（CSV）",
 		DefaultPath: "ncreamer-list.csv",
 	})
+	a.finishExportCSV(out, err)
+}
+
+func (a *app) startExportCSV() {
+	if a.busy {
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		out, err := a.saveDialog(mygo.SaveDialogOptions{
+			Parent:      a.win,
+			Title:       "导出清单（CSV）",
+			DefaultPath: "ncreamer-list.csv",
+		})
+		a.onUI(func() { a.finishExportCSV(out, err) })
+	}()
+}
+
+func (a *app) finishExportCSV(out string, err error) {
 	a.busy = false
 	if err != nil || out == "" {
 		a.status = ""
@@ -3153,6 +3350,25 @@ func (a *app) importCSV() {
 		Parent: a.win,
 		Title:  "导入清单（CSV）",
 	})
+	a.finishImportCSV(paths, err)
+}
+
+func (a *app) startImportCSV() {
+	if a.busy {
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		paths, err := a.openDialog(mygo.OpenDialogOptions{
+			Parent: a.win,
+			Title:  "导入清单（CSV）",
+		})
+		a.onUI(func() { a.finishImportCSV(paths, err) })
+	}()
+}
+
+func (a *app) finishImportCSV(paths []string, err error) {
 	a.busy = false
 	if err != nil || len(paths) == 0 {
 		a.status = ""
@@ -3179,9 +3395,10 @@ func (a *app) importFrom(path string) (plan []core.RenameOp, errs []error) {
 	}
 	// 导入的计划不是按步骤算出来的,而是表格里写好的:它就是当前计划,
 	// 不该被判成"过期"——否则含 AI 步骤时导入完就点不了执行。
-	// 必须写在重建 a.files 之后:planFiles 记的是"这份计划覆盖几个文件",
-	// 拿导入前的数量记,一进来就被判成过期。
-	a.planSpec, a.planFiles = a.specKey(), len(a.files)
+	// 必须写在重建 a.files 之后:快照记的是"这份计划属于哪份清单",
+	// 拿导入前的清单记,一进来就被判成过期。
+	a.bumpFiles()
+	a.storePlan(plan, a.snapshotPlan())
 	a.applied, a.appliedAt, a.appliedCount = false, time.Time{}, 0
 	// 导入换掉的是整份清单:此时"撤回清空"会把用户刚导入的东西整批盖掉。
 	a.dropClearUndo()
@@ -3488,7 +3705,8 @@ func (a *app) planStale() bool {
 // 分开报是为了底栏那句话能对着真正变了的东西说:改了模板却说"加了文件",
 // 用户会去翻文件清单,而那里什么都没变。
 func (a *app) planStaleWhy() string {
-	if !a.hasAIStep() {
+	// 没有要执行的变更时,"计划是否过期"没有意义:主按钮本来就是灰的。
+	if !a.hasChanges() {
 		return ""
 	}
 	// planSpec 为空 = 还没按任何步骤算过(刚加进 AI 步骤、还没点过预览)。
@@ -3500,7 +3718,9 @@ func (a *app) planStaleWhy() string {
 	if a.planSpec != a.specKey() {
 		return "步骤改了，计划还是旧的"
 	}
-	if a.planFiles != len(a.files) {
+	// 只比数量会漏掉重排和等量替换:文件数没变,但第 i 份计划已经不属于
+	// 第 i 个文件了。代际号 + 有序路径摘要才能把这两种情况都挡住。
+	if a.planGen != a.filesGen || a.planKey != a.filesSignature() {
 		return "文件变了，计划还是旧的"
 	}
 	return ""
@@ -3511,6 +3731,9 @@ func (a *app) planStaleWhy() string {
 // this synchronously in the click handler froze the window with no feedback;
 // now the UI shows a spinner while we wait. apply/undo follow the same shape.
 func (a *app) previewAsync() {
+	if a.busy {
+		return
+	}
 	// 状态先在 UI 线程上立起来,再开后台。点击一返回就是忙碌态,不会出现
 	// "刚点完还显示空闲"的窗口(测试与真实用户都看得见这个窗口)。
 	a.busy = true
@@ -3523,6 +3746,11 @@ func (a *app) previewAsync() {
 	// 就点停止,那时候 aiCancel 必须是有效的。
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.aiCancel = cancel
+	// 快照在"开局"这一刻取:节奏慢的模型可能跑几十秒,期间步骤或文件
+	// 清单都可能被改。完成时再取快照,会把一份按旧输入算的结果标成最新。
+	snap := a.snapshotPlan()
+	specs := a.stepSpecs()
+	paths := a.paths()
 	a.update()
 	// Tick the UI once a second so the wait shows live elapsed seconds instead of
 	// a frozen spinner. The user can tell it's working, not hung.
@@ -3540,16 +3768,18 @@ func (a *app) previewAsync() {
 		}
 	}()
 	go func() {
-		defer func() {
+		out := a.computePreview(runCtx, specs, paths, a.aiPrefetchHook(true))
+		// 收尾整个回到 UI 线程:busy/status/ops 全是界面状态,worker 只交结果。
+		a.onUI(func() {
 			close(stop)
 			cancel()
 			a.aiCancel = nil
 			a.busy = false
 			a.busyAI = false
 			a.setAIProgress(0, 0)
+			a.commitPreview(out, snap)
 			a.update()
-		}()
-		a.previewRun(runCtx, true)
+		})
 	}()
 }
 
@@ -3702,40 +3932,68 @@ func (a *app) previewSync(withProgress bool) {
 	a.previewRun(context.Background(), withProgress)
 }
 
-// previewRun 是 previewSync 的带 context 版本:runCtx 被取消时,联网命名
-// 那一段会尽快收手,而不是把剩下的请求一个个等完。
-func (a *app) previewRun(runCtx context.Context, withProgress bool) {
-	rules, err := core.ParseRules(a.stepSpecs())
+// previewOutcome 是"这一轮预览算出了什么"。它是纯数据:worker 交回来
+// 的只有它,落到 a.* 上的事全在 commitPreview 里、在 UI 线程上做。
+type previewOutcome struct {
+	ops      []core.RenameOp
+	parseErr error
+	stopped  bool
+}
+
+// computePreview 只读传入的 specs/paths,不碰 app 的字段,所以可以在
+// 后台 goroutine 上跑。runCtx 被取消时,联网命名那一段会尽快收手。
+func (a *app) computePreview(runCtx context.Context, specs, paths []string, progress func(done, total int)) previewOutcome {
+	rules, err := core.ParseRules(specs)
 	if err != nil {
+		return previewOutcome{parseErr: err}
+	}
+	ops, _ := core.RunPipelineProgressCtx(runCtx, rules, paths, progress)
+	return previewOutcome{ops: ops, stopped: runCtx.Err() != nil}
+}
+
+// previewRun 是 previewSync 的带 context 版本。
+func (a *app) previewRun(runCtx context.Context, withProgress bool) {
+	snap := a.snapshotPlan()
+	out := a.computePreview(runCtx, a.stepSpecs(), a.paths(), a.aiPrefetchHook(withProgress))
+	a.commitPreview(out, snap)
+}
+
+// commitPreview 把一轮预览的结果落到界面上。必须在 UI 线程上调用。
+//
+// snap 是这一轮开局时的快照:结果只能绑在它上面。文件清单在计算期间
+// 变了的话(拖进来一个文件、删掉一行),这份 ops 的下标已经对不上
+// 现在的 a.files,装上去就是"第 i 份计划改第 j 个文件"。
+func (a *app) commitPreview(out previewOutcome, snap planSnapshot) {
+	if out.parseErr != nil {
 		// 整轮算不出来:记住原因,a.ops 置空(没有可信的新名字可用),
 		// 但界面不能因此装作"没有预览这回事"——见 previewErr 的注释。
 		//
 		// 原因先翻译成"第几步":core 只知道规则号,而列表里可能因为
 		// 空 spec 的步骤而错位(见 stepForSpec)。
-		msg := a.specErrText(err.Error())
-		a.ops = nil
+		msg := a.specErrText(out.parseErr.Error())
 		a.previewErr = msg
-		if i, _, ok := a.specErrAt(err.Error()); ok {
+		if i, _, ok := a.specErrAt(out.parseErr.Error()); ok {
 			a.previewErrStep = i
 		} else {
 			a.previewErrStep = -1
 		}
 		a.status = msg
-		// 算不出来也算"按当前步骤算过一遍":planSpec 跟上,免得界面同时
+		// 算不出来也算"按当前步骤算过一遍":计划跟上,免得界面同时
 		// 喊"算不出来"和"计划已过期"两句话。
-		a.planSpec, a.planFiles = a.specKey(), len(a.files)
+		a.storePlan(nil, snap)
+		return
+	}
+	if !a.filesMatch(snap) {
+		// 计算期间清单变了(拖放、外部打开、删行)。旧结果的下标已经
+		// 不属于现在的清单,宁可作废也不能错位装上去。
+		a.status = "文件清单变了，这一轮预览作废；请再点一次「预览」"
 		return
 	}
 	a.previewErr = ""
 	a.previewErrStep = -1
-	paths := make([]string, len(a.files))
-	for i := range a.files {
-		paths[i] = a.files[i].path
-	}
-	ops, _ := core.RunPipelineProgressCtx(runCtx, rules, paths, a.aiPrefetchHook(withProgress))
-	a.ops = ops
-	a.planSpec, a.planFiles = a.specKey(), len(a.files)
-	if a.aiStopped {
+	a.storePlan(out.ops, snap)
+	ops := out.ops
+	if out.stopped {
 		// 停止之后那些行都带着"已取消"的错误,但它们不是失败:用户自己
 		// 按的停止。写成"12 个有问题"会把人赶去查网络,而网络一直好好的。
 		// 已经算出来的新名字仍然有效,所以说清"还能接着用"。
@@ -3796,7 +4054,7 @@ func (a *app) handleShortcuts(c *ui.Context) {
 		return
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyO) && !a.busy {
-		go a.addFilesDialog()
+		a.startAddFilesDialog()
 	}
 	if c.Shortcut(0, ui.KeyF1) {
 		a.openHelp()
@@ -3808,7 +4066,7 @@ func (a *app) handleShortcuts(c *ui.Context) {
 		// 与点按钮同一套语言:第一次按只挂确认态,再按一次才执行。
 		if a.confirmApply && !a.confirmStale() {
 			a.dropConfirm()
-			go a.apply()
+			a.startApply()
 		} else {
 			a.armConfirm("apply")
 		}
@@ -3817,7 +4075,7 @@ func (a *app) handleShortcuts(c *ui.Context) {
 		// 与点按钮同一套语言:先挂确认态,再按一次才真回滚
 		if a.confirmUndo && !a.confirmStale() {
 			a.dropConfirm()
-			go a.undo()
+			a.startUndo()
 		} else {
 			a.armConfirm("undo")
 		}
@@ -3882,12 +4140,12 @@ func (a *app) armConfirm(which string) {
 	a.confirmAt = time.Now()
 	// 界面只在有事件时重画。用户点完第一下就撒手,没有事件,
 	// confirmStale 永远没机会跑,确认态就一直挂着。所以自己排一次重画。
-	go func(at time.Time) {
+	go func() {
 		time.Sleep(3*time.Second + 100*time.Millisecond)
-		if a.confirmAt.Equal(at) {
-			a.update()
-		}
-	}(a.confirmAt)
+		// 只要求重画,不读 a.confirmAt:那一帧里的 confirmStale 会在
+		// UI 线程上判断这次确认是否已经过期。读它就成了跨线程读。
+		a.update()
+	}()
 }
 
 // dropConfirm 收回所有二次确认态。
@@ -4003,18 +4261,54 @@ func countErrs(ops []core.RenameOp) (n int) {
 	return
 }
 
-func (a *app) apply() {
+// applySnapshot 是"这一轮执行"的全部输入,在 UI 线程上取好再交给 worker。
+// worker 不读 a.ops/a.files:那是界面状态,和这一帧的构建是同一份内存。
+type applySnapshot struct {
+	plan    []core.RenameOp
+	journal string
+	snap    planSnapshot
+}
+
+// beginApply 在 UI 线程上立起忙碌态并取快照。applying 是"已经有一次执行
+// 在路上"的闸门:连按两次 Ctrl+Enter 时第二下必须当场退出,而不是把
+// 同一批文件再改一遍(第二遍会把每个目标都撞成"已存在同名文件")。
+func (a *app) beginApply() (*applySnapshot, bool) {
+	if a.applying || a.busy {
+		return nil, false
+	}
+	a.applying = true
 	a.busy = true
 	a.busyStart = time.Now()
-	a.update()
 	a.busyDone, a.busyTotal = 0, len(a.ops)
-	rep, err := core.ApplyPlanReport(a.ops, a.settings.Journal, func(done, total int) {
-		a.busyDone, a.busyTotal = done, total
-		a.update()
-	})
+	return &applySnapshot{
+		plan:    append([]core.RenameOp(nil), a.ops...),
+		journal: a.settings.Journal,
+		snap:    a.snapshotPlan(),
+	}, true
+}
+
+// endApply 收回忙碌态。applying 要留到 finishApply 之后再清,否则
+// "忙碌态已消失、结果还没落地"这一帧里,第二下执行会从同一个起点重来。
+func (a *app) endApply() {
 	a.busy = false
 	a.busyStart = time.Time{}
 	a.busyDone, a.busyTotal = 0, 0
+}
+
+// finishApply 把执行结果合并回 a.ops/a.files 并写底栏。只在 UI 线程上跑。
+func (a *app) finishApply(s *applySnapshot, rep core.ApplyReport, err error) {
+	defer func() { a.applying = false }()
+	a.endApply()
+	// 结果按快照的座位号合并回去。计划在这期间被换掉(理论上被闸门挡住,
+	// 但不赌)时不能按座位号合并——那会把 A 的结果写进 B 的行里。
+	if a.planMatches(s.snap) {
+		for i := range s.plan {
+			if i >= len(a.ops) {
+				break
+			}
+			a.ops[i] = s.plan[i]
+		}
+	}
 	a.applied = true
 	if err != nil {
 		a.status = "执行出错：" + err.Error()
@@ -4053,14 +4347,61 @@ func (a *app) apply() {
 		}
 		a.assignExtColors(a.currentTheme())
 	}
+	// 改名之后 a.files 里的路径全变了,计划的"文件清单摘要"也要跟着换,
+	// 否则下一帧会把一份刚执行完的计划判成过期。
+	a.bumpFiles()
+	a.storePlan(a.ops, a.snapshotPlan())
+}
+
+// apply 同步执行一整批,给测试与无窗口路径用。
+func (a *app) apply() {
+	s, ok := a.beginApply()
+	if !ok {
+		return
+	}
+	a.update()
+	rep, err := core.ApplyPlanReport(s.plan, s.journal, func(done, total int) {
+		a.busyDone, a.busyTotal = done, total
+		a.update()
+	})
+	a.finishApply(s, rep, err)
 	a.update()
 }
 
-func (a *app) undo() {
+// startApply 是窗口里的那条路:状态在 UI 线程上立好,磁盘 IO 在后台,
+// 收尾再投回 UI 线程。动几百个文件时界面不会僵住。
+func (a *app) startApply() {
+	s, ok := a.beginApply()
+	if !ok {
+		return
+	}
+	a.update()
+	go func() {
+		rep, err := core.ApplyPlanReport(s.plan, s.journal, func(done, total int) {
+			a.onUI(func() {
+				a.busyDone, a.busyTotal = done, total
+			})
+		})
+		a.onUI(func() {
+			a.finishApply(s, rep, err)
+			a.update()
+		})
+	}()
+}
+
+func (a *app) beginUndo() bool {
+	if a.applying || a.busy {
+		return false
+	}
+	a.applying = true
 	a.busy = true
 	a.busyStart = time.Now()
-	a.update()
-	rep, err := core.UndoJournalReport(a.settings.Journal)
+	return true
+}
+
+// finishUndo 按"确实退回去了"的那些更新界面。只在 UI 线程上跑。
+func (a *app) finishUndo(rep core.UndoReport, err error) {
+	defer func() { a.applying = false }()
 	a.busy = false
 	a.busyStart = time.Time{}
 	// 只按"确实退回去了"的那些更新界面。以前是遍历所有 Applied 的行
@@ -4071,7 +4412,7 @@ func (a *app) undo() {
 		restored[name] = true
 	}
 	for i := range a.ops {
-		if !a.ops[i].Applied || !restored[a.ops[i].NewName] {
+		if !a.ops[i].Applied || !restored[a.ops[i].NewName] || i >= len(a.files) {
 			continue
 		}
 		fi := statFileKeepGroup(filepath.Join(a.ops[i].Dir, a.ops[i].OldName), a.files[i].group)
@@ -4101,7 +4442,37 @@ func (a *app) undo() {
 	default:
 		a.status = "没有可撤销的更名"
 	}
+	// 撤销把路径换回旧名了:计划的清单摘要跟着换,否则这一帧之后
+	// "执行更名"会被判成"文件变了",撤销完反而不让再执行。
+	a.bumpFiles()
+	a.storePlan(a.ops, a.snapshotPlan())
+}
+
+// undo 同步撤销,给测试与无窗口路径用。
+func (a *app) undo() {
+	if !a.beginUndo() {
+		return
+	}
 	a.update()
+	rep, err := core.UndoJournalReport(a.settings.Journal)
+	a.finishUndo(rep, err)
+	a.update()
+}
+
+// startUndo 是窗口里的那条路:日志读取与改名在后台,收尾回到 UI 线程。
+func (a *app) startUndo() {
+	if !a.beginUndo() {
+		return
+	}
+	journal := a.settings.Journal
+	a.update()
+	go func() {
+		rep, err := core.UndoJournalReport(journal)
+		a.onUI(func() {
+			a.finishUndo(rep, err)
+			a.update()
+		})
+	}()
 }
 
 // detectType gives the 识别类型 column: the format by extension, plus a
@@ -4265,11 +4636,17 @@ func borderColorFor(dt *derivedTheme, dark bool) ui.Color { return dt.panes(dark
 // 必须排在帧首:这些路径都是在构建这一帧的途中发现的,当场 append 会让
 // 正在逐行构建的列表长度对不上。
 func (a *app) drainPendingDrop() {
-	if len(a.pendingDrop) == 0 {
+	// 执行/撤销/联网命名期间不许动 a.files:a.ops 和第 i 个文件是一一
+	// 对应的,中途插进来一个文件,后面每一行的计划都错位(联网命名还会
+	// 让一整轮请求的结果作废)。路径留在队列里,这一轮结束后的第一帧
+	// 自然会加进来。
+	if a.applying || a.busyAI {
 		return
 	}
-	paths := a.pendingDrop
-	a.pendingDrop = nil
+	paths := a.takePendingDrop()
+	if len(paths) == 0 {
+		return
+	}
 	a.addPaths(paths)
 }
 
@@ -4298,7 +4675,7 @@ func (a *app) openExternal(path string) {
 	if path == "" {
 		return
 	}
-	a.pendingDrop = append(a.pendingDrop, path)
+	a.queueDrop(path)
 	a.update()
 }
 

@@ -231,10 +231,10 @@ func (a *app) settingsDialog(c *ui.Context) {
 									prose(c, "设置保存在程序目录 "+settingsFile+"，可导出后在其他机器导入。")
 									ui.Row(c).Gap(8).Children(func() {
 										if softButton(c, "导出设置…", true).Radius(6).Clicked() {
-											go a.exportSettings()
+											a.startExportSettings()
 										}
 										if softButton(c, "导入设置…", true).Radius(6).Clicked() {
-											go a.importSettings()
+											a.startImportSettings()
 										}
 									})
 								})
@@ -345,10 +345,10 @@ func (a *app) settingsDialog(c *ui.Context) {
 							prose(c, "设置保存在程序目录 "+settingsFile+"，可导出后在其他机器导入。")
 							ui.Row(c).Gap(8).Children(func() {
 								if softButton(c, "导出设置…", true).Radius(6).Clicked() {
-									go a.exportSettings()
+									a.startExportSettings()
 								}
 								if softButton(c, "导入设置…", true).Radius(6).Clicked() {
-									go a.importSettings()
+									a.startImportSettings()
 								}
 							})
 						})
@@ -406,6 +406,26 @@ func (a *app) exportSettings() {
 		Title:       "导出设置",
 		DefaultPath: "ncreamer-settings.json",
 	})
+	a.finishExportSettings(out, err)
+}
+
+func (a *app) startExportSettings() {
+	if a.busy {
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		out, err := a.saveDialog(mygo.SaveDialogOptions{
+			Parent:      a.win,
+			Title:       "导出设置",
+			DefaultPath: "ncreamer-settings.json",
+		})
+		a.onUI(func() { a.finishExportSettings(out, err) })
+	}()
+}
+
+func (a *app) finishExportSettings(out string, err error) {
 	a.busy = false
 	if err != nil || out == "" {
 		a.update()
@@ -426,6 +446,25 @@ func (a *app) importSettings() {
 		Parent: a.win,
 		Title:  "导入设置",
 	})
+	a.finishImportSettings(paths, err)
+}
+
+func (a *app) startImportSettings() {
+	if a.busy {
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		paths, err := a.openDialog(mygo.OpenDialogOptions{
+			Parent: a.win,
+			Title:  "导入设置",
+		})
+		a.onUI(func() { a.finishImportSettings(paths, err) })
+	}()
+}
+
+func (a *app) finishImportSettings(paths []string, err error) {
 	a.busy = false
 	if err != nil || len(paths) == 0 {
 		a.update()
@@ -447,22 +486,57 @@ func (a *app) importSettings() {
 	a.update()
 }
 
-// commitImport 备份现有设置再写入新的。备份失败就不写:一份覆盖掉
-// 找不回来的配置,比一次没导成功严重得多。
+// backupAndWriteSettings 备份现有设置再写入新的,返回给用户看的那句话。
+// 备份失败就不写:一份覆盖掉找不回来的配置,比一次没导成功严重得多。
+// ok=false 表示整件事没成,界面不该把新设置当成生效了。
+func backupAndWriteSettings(s Settings) (msg string, ok bool) {
+	dst := settingsFilePath()
+	if old, err := os.ReadFile(dst); err == nil {
+		bak := dst + ".bak"
+		if err := os.WriteFile(bak, old, 0o644); err != nil {
+			return "导入已取消：备份原设置失败（" + err.Error() + "）", false
+		}
+	}
+	if err := os.WriteFile(dst, mustJSON(s), 0o644); err != nil {
+		return "设置已生效，但写盘失败：" + err.Error(), true
+	}
+	return "设置已导入并保存（原设置备份为 " + filepath.Base(dst) + ".bak）", true
+}
+
+// commitImport 备份现有设置再写入新的,给测试与无窗口路径用。
 func (a *app) commitImport() {
 	if a.importPending == nil {
 		return
 	}
 	s := *a.importPending
-	dst := settingsFilePath()
-	if old, err := os.ReadFile(dst); err == nil {
-		bak := dst + ".bak"
-		if err := os.WriteFile(bak, old, 0o644); err != nil {
-			a.status = "导入已取消：备份原设置失败（" + err.Error() + "）"
-			a.importPending, a.importPath, a.importOpen = nil, "", false
-			a.update()
-			return
-		}
+	msg, ok := backupAndWriteSettings(s)
+	a.finishCommitImport(s, msg, ok)
+}
+
+// startCommitImport 是窗口里的入口:备份与写盘在后台,状态回 UI 线程改。
+func (a *app) startCommitImport() {
+	if a.importPending == nil || a.busy {
+		return
+	}
+	s := *a.importPending
+	a.busy = true
+	a.update()
+	go func() {
+		msg, ok := backupAndWriteSettings(s)
+		a.onUI(func() {
+			a.busy = false
+			a.finishCommitImport(s, msg, ok)
+		})
+	}()
+}
+
+// finishCommitImport 把导入结果落到界面上。只在 UI 线程上跑。
+func (a *app) finishCommitImport(s Settings, msg string, ok bool) {
+	a.status = msg
+	if !ok {
+		a.importPending, a.importPath, a.importOpen = nil, "", false
+		a.update()
+		return
 	}
 	a.settings = s
 	// 设置面板可能还开着(导入是从它里面点的)。草稿必须跟着换,
@@ -473,11 +547,6 @@ func (a *app) commitImport() {
 	}
 	a.syncSeedUI()
 	a.ApplySettings()
-	if err := os.WriteFile(dst, mustJSON(a.settings), 0o644); err != nil {
-		a.status = "设置已生效，但写盘失败：" + err.Error()
-	} else {
-		a.status = "设置已导入并保存（原设置备份为 " + filepath.Base(dst) + ".bak）"
-	}
 	a.importPending, a.importPath, a.importOpen = nil, "", false
 	a.update()
 }
@@ -587,7 +656,7 @@ func (a *app) importDialog(c *ui.Context) {
 				}
 				confirm := ui.PrimaryButton(c, "导入并保存").Radius(6)
 				if confirm.Clicked() {
-					go a.commitImport()
+					a.startCommitImport()
 				}
 			})
 		})

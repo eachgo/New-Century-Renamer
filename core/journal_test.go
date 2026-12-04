@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,5 +115,205 @@ func TestUndoJournalBestEffort(t *testing.T) {
 	// 日志已标记为撤销过,再点一次不会再动任何文件
 	if n := JournalCount(journal); n != 1 {
 		t.Errorf("撤销后日志应只剩失败的那 1 条, got %d", n)
+	}
+}
+
+// renameOne applies a single a.txt -> b.txt rename and returns its journal.
+func renameOne(t *testing.T, dir string) (string, RenameOp) {
+	t.Helper()
+	src := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(src, []byte("ORIGINAL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "j.json")
+	plan := []RenameOp{{Dir: dir, OldName: "a.txt", NewName: "b.txt"}}
+	if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+		t.Fatal(err)
+	}
+	return journal, plan[0]
+}
+
+// 撤销的第一条红线:旧名已经被用户的新文件占住时,绝不能覆盖它。
+// Windows 的 os.Rename 会静默替换目标,这一步只能靠调用前的检查。
+func TestUndoRefusesWhenOldNameOccupied(t *testing.T) {
+	dir := t.TempDir()
+	journal, _ := renameOne(t, dir)
+
+	// 用户在执行之后又新建了一个同名文件
+	old := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(old, []byte("NEW-USER-WORK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := UndoJournalReport(journal)
+	if err != nil {
+		t.Fatalf("整批错误不该返回: %v", err)
+	}
+	if len(rep.Restored) != 0 || len(rep.Failed) != 1 {
+		t.Fatalf("应拒绝撤销, rep=%+v", rep)
+	}
+	if !strings.Contains(rep.Failed[0], "没有覆盖") {
+		t.Errorf("失败原因应说明没有覆盖: %q", rep.Failed[0])
+	}
+	if b, _ := os.ReadFile(old); string(b) != "NEW-USER-WORK" {
+		t.Fatalf("用户的新文件被改动了: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "b.txt")); string(b) != "ORIGINAL" {
+		t.Fatalf("改名后的文件不该被移动: %q", b)
+	}
+	// 拒绝之后日志仍是可撤销的(等用户处理掉冲突再退)
+	if n := JournalCount(journal); n != 1 {
+		t.Errorf("拒绝撤销不该把记录标记成已撤销, got %d", n)
+	}
+}
+
+// 撤销的第二条红线:新名下面的文件已经被换成别的东西时,不能把它当成
+// 自己改过的文件搬回旧名。
+func TestUndoRefusesWhenNewNameReplaced(t *testing.T) {
+	dir := t.TempDir()
+	journal, _ := renameOne(t, dir)
+
+	newPath := filepath.Join(dir, "b.txt")
+	if err := os.Remove(newPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, []byte("STRANGER"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := UndoJournalReport(journal)
+	if err != nil {
+		t.Fatalf("整批错误不该返回: %v", err)
+	}
+	if len(rep.Restored) != 0 || len(rep.Failed) != 1 {
+		t.Fatalf("应拒绝撤销, rep=%+v", rep)
+	}
+	if !strings.Contains(rep.Failed[0], "外部修改") {
+		t.Errorf("失败原因应说明内容已变: %q", rep.Failed[0])
+	}
+	if b, _ := os.ReadFile(newPath); string(b) != "STRANGER" {
+		t.Fatalf("陌生文件被移动了: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.txt")); err == nil {
+		t.Fatal("陌生文件不该被改成旧名")
+	}
+}
+
+// 同尺寸、同 mtime 附近但内容不同的文件也要挡住:指纹比的是内容。
+func TestUndoRefusesModifiedContent(t *testing.T) {
+	dir := t.TempDir()
+	journal, _ := renameOne(t, dir)
+	newPath := filepath.Join(dir, "b.txt")
+	// 长度与原来一样("ORIGINAL" 8 字节),只改内容
+	if err := os.WriteFile(newPath, []byte("TAMPERED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, _ := UndoJournalReport(journal)
+	if len(rep.Restored) != 0 || len(rep.Failed) != 1 {
+		t.Fatalf("内容变了仍被撤销: %+v", rep)
+	}
+	if b, _ := os.ReadFile(newPath); string(b) != "TAMPERED" {
+		t.Fatalf("被改过的文件被搬走了: %q", b)
+	}
+}
+
+// 旧版日志没有指纹:仍要拒绝覆盖,只是无法再做身份校验。
+func TestUndoLegacyJournalRefusesOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "old.json")
+	j := journalFile{Time: "2026-01-01T00:00:00Z", Renames: []RenameOp{
+		{Dir: dir, OldName: "a.txt", NewName: "b.txt", Applied: true},
+	}}
+	b, _ := json.Marshal(j)
+	if err := os.WriteFile(journal, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("USER"), 0o644)
+	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("RENAMED"), 0o644)
+
+	rep, err := UndoJournalReport(journal)
+	if err != nil {
+		t.Fatalf("整批错误不该返回: %v", err)
+	}
+	if len(rep.Failed) != 1 || len(rep.Restored) != 0 {
+		t.Fatalf("旧日志也不该覆盖已占用的旧名: %+v", rep)
+	}
+	if c, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(c) != "USER" {
+		t.Fatalf("用户文件被覆盖: %q", c)
+	}
+}
+
+// 中途崩溃:主日志还没写,但 .partial 里已经有改过名的记录,仍要能退。
+func TestUndoJournalRecoversAfterCrashMidBatch(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+	src := filepath.Join(dir, "a.txt")
+	os.WriteFile(src, []byte("ORIGINAL"), 0o644)
+	os.Rename(src, filepath.Join(dir, "b.txt"))
+	fp, err := fingerprintFile(filepath.Join(dir, "b.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟"第二个文件改到一半进程被杀":主日志从未写
+	op := RenameOp{Dir: dir, OldName: "a.txt", NewName: "b.txt", Applied: true, FP: &fp}
+	if err := appendJournalOp(journal, op); err != nil {
+		t.Fatal(err)
+	}
+	if n := JournalCount(journal); n != 1 {
+		t.Fatalf("增量日志应算作可撤销, got %d", n)
+	}
+	if err := UndoJournal(journal); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(src); string(b) != "ORIGINAL" {
+		t.Fatalf("崩溃后没能退回: %q", b)
+	}
+	if _, err := os.Stat(journalPartialPath(journal)); !os.IsNotExist(err) {
+		t.Fatalf("撤销完应清掉 .partial, err=%v", err)
+	}
+}
+
+// 整批成功但 .partial 没删掉(删除失败)时,不能把同一批撤销两遍。
+func TestUndoIgnoresPartialLeftoverOfFinishedBatch(t *testing.T) {
+	dir := t.TempDir()
+	journal, op := renameOne(t, dir)
+	// 重新造一份与主日志同内容的 partial
+	os.Remove(journalPartialPath(journal))
+	if err := appendJournalOp(journal, op); err != nil {
+		t.Fatal(err)
+	}
+	if n := JournalCount(journal); n != 1 {
+		t.Fatalf("同一批只该算一次, got %d", n)
+	}
+	if err := UndoJournal(journal); err != nil {
+		t.Fatal(err)
+	}
+	if n := JournalCount(journal); n != 0 {
+		t.Fatalf("撤销后不该还有可撤销记录, got %d", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.txt")); err != nil {
+		t.Fatalf("撤销后旧名应回来: %v", err)
+	}
+}
+
+// 日志写入必须是原子替换:中途不留半截文件,也不留临时文件。
+func TestJournalWriteLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	journal, _ := renameOne(t, dir)
+	left, err := filepath.Glob(filepath.Join(dir, "."+filepath.Base(journal)+".tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) > 0 {
+		t.Fatalf("原子写留下了临时文件: %v", left)
+	}
+	var jf journalFile
+	b, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &jf); err != nil {
+		t.Fatalf("日志不是完整 JSON: %v", err)
+	}
+	if len(jf.Renames) != 1 || jf.Renames[0].FP == nil {
+		t.Fatalf("日志应带指纹: %+v", jf.Renames)
 	}
 }

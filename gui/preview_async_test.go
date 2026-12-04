@@ -72,14 +72,11 @@ func TestPreviewAsyncShowsSpinner(t *testing.T) {
 		t.Errorf("忙碌时应显示等待文案,实际界面文字: %q", texts)
 	}
 
-	// Wait for the background call to finish (poll up to ~5s).
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !a.busyAI && atomic.LoadInt32(&hits) >= 1 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	// Wait for the background call to finish (poll up to ~5s). 有没有收尾
+	// 由 UI 线程上的帧决定,所以泵帧而不是干等。
+	pumpUntil(tt, 5*time.Second, func() bool {
+		return !a.busyAI && atomic.LoadInt32(&hits) >= 1
+	})
 	if a.busyAI {
 		t.Fatal("模型回答后 busyAI 未复位(界面会一直卡住'联网中')")
 	}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -697,6 +698,127 @@ func TestPreflightRejectsPathSeparator(t *testing.T) {
 	}
 	if _, err := os.Stat(p); err != nil {
 		t.Fatalf("原文件应原地不动: %v", err)
+	}
+}
+
+// 日志里的目录必须是绝对路径:CLI 换个工作目录再撤销时,相对路径会指向
+// 另一个目录里的同名文件。
+func TestApplyPlanStoresAbsoluteDirs(t *testing.T) {
+	base := t.TempDir()
+	sub := filepath.Join(base, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "a.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(base, "j.json")
+	plan := []RenameOp{{Dir: rel, OldName: "a.txt", NewName: "b.txt"}}
+	if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+		t.Fatal(err)
+	}
+	var jf journalFile
+	b, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &jf); err != nil {
+		t.Fatal(err)
+	}
+	if len(jf.Renames) != 1 || !filepath.IsAbs(jf.Renames[0].Dir) {
+		t.Fatalf("日志里的 dir 不是绝对路径: %+v", jf.Renames)
+	}
+	if filepath.Clean(jf.Renames[0].Dir) != filepath.Clean(sub) {
+		t.Fatalf("日志 dir = %q, 应为 %q", jf.Renames[0].Dir, sub)
+	}
+}
+
+// 完整的回归:在 A 里用相对路径改名,到 B 里撤销,必须还原 A 的文件,
+// B 里的同名文件一个字都不能动。
+func TestUndoRestoresOriginalDirAfterChdir(t *testing.T) {
+	base := t.TempDir()
+	workA := filepath.Join(base, "A")
+	workB := filepath.Join(base, "B")
+	for _, d := range []string{workA, workB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(workA, "song.txt"), []byte("A-DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(base, "journal.json")
+
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workA); err != nil {
+		t.Fatal(err)
+	}
+	plan := []RenameOp{{Dir: ".", OldName: "song.txt", NewName: "track.txt"}}
+	_, applyErr := ApplyPlanReport(plan, journal, nil)
+	if err := os.Chdir(oldwd); err != nil {
+		t.Fatal(err)
+	}
+	if applyErr != nil {
+		t.Fatal(applyErr)
+	}
+
+	// B 里有一个同名文件:撤销若按当前目录解析,就会动到它。
+	if err := os.WriteFile(filepath.Join(workB, "track.txt"), []byte("B-USER"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workB); err != nil {
+		t.Fatal(err)
+	}
+	undoErr := UndoJournal(journal)
+	if err := os.Chdir(oldwd); err != nil {
+		t.Fatal(err)
+	}
+	if undoErr != nil {
+		t.Fatal(undoErr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(workA, "song.txt")); string(b) != "A-DATA" {
+		t.Fatalf("A 里的文件没有被还原: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(workB, "track.txt")); string(b) != "B-USER" {
+		t.Fatalf("B 里的同名文件被误伤: %q", b)
+	}
+}
+
+// 仅大小写改名的中转名不能碰用户的同名文件。
+func TestCaseOnlyRenameKeepsUserTempNamedFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "foo.txt")
+	if err := os.WriteFile(src, []byte("SRC"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	userFile := filepath.Join(dir, "Foo.TXT.ncreamer-tmp-0")
+	if err := os.WriteFile(userFile, []byte("USER"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := []RenameOp{{Dir: dir, OldName: "foo.txt", NewName: "Foo.TXT"}}
+	rep, err := ApplyPlanReport(plan, filepath.Join(dir, "j.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Renamed != 1 {
+		t.Fatalf("仅大小写改名应成功: %+v", rep)
+	}
+	if b, err := os.ReadFile(userFile); err != nil || string(b) != "USER" {
+		t.Fatalf("用户的同名中转文件被覆盖了: %q err=%v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "Foo.TXT")); err != nil || string(b) != "SRC" {
+		t.Fatalf("改名结果不对: %q err=%v", b, err)
 	}
 }
 
