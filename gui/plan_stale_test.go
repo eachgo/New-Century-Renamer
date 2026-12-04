@@ -39,7 +39,7 @@ func planStaleApp(t *testing.T) (*app, *ui.Tester) {
 	writeTestFile(t, filepath.Join(dir, "a.mp3"), "x")
 	a.addPaths([]string{filepath.Join(dir, "a.mp3")})
 	// addPaths 看到 AI 步骤不会自动预览(见那里的注释),显式算一次。
-	a.preview()
+	a.previewNetwork(false)
 	tt := ui.NewTester(a.view, 1280, 800)
 	tt.Frame()
 	tt.Frame()
@@ -83,7 +83,7 @@ func TestStaleAIPlanDisablesApply(t *testing.T) {
 	}
 
 	// 点过预览(这里直接调 preview,等价)之后闸门放开。
-	a.preview()
+	a.previewNetwork(false)
 	tt.Frame()
 	tt.Frame()
 	if a.planStale() {

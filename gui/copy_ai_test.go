@@ -171,7 +171,7 @@ func TestEnvAIBaseIsUsedByTheGUI(t *testing.T) {
 	a.files = []fileInfo{statFile(filepath.Join(dir, "a.mp3"))}
 	a.steps = []guiRule{step("tpl")}
 	a.steps[0].tpl = "<AI:起名>-<SEQ>"
-	a.preview()
+	a.previewNetwork(false)
 
 	if atomic.LoadInt32(&hits) == 0 {
 		t.Fatal("请求没有发到环境变量里的地址")

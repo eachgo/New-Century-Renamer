@@ -36,7 +36,7 @@ func aiBudgetApp(t *testing.T, files ...string) (*app, *int32) {
 	for _, n := range files {
 		a.files = append(a.files, fileInfo{path: filepath.Join(dir, n), size: 10})
 	}
-	a.preview()
+	a.previewNetwork(false)
 	return a, &hits
 }
 
@@ -61,7 +61,7 @@ func TestNoAIBudgetHintWithoutAIStep(t *testing.T) {
 	a.steps = []guiRule{step("case.lower")}
 	dir := t.TempDir()
 	a.files = append(a.files, fileInfo{path: filepath.Join(dir, "ABC.mp3"), size: 10})
-	a.preview()
+	a.previewNetwork(false)
 	tt := ui.NewTester(a.view, 1280, 800)
 	tt.Frame()
 	tt.Frame()

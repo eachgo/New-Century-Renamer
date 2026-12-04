@@ -614,7 +614,7 @@ func numDecimals(step float64) int {
 // The two live inside one bordered box with no gap between them, so the
 // control reads as one field with a step area, not as two controls that
 // happen to sit next to each other.
-func numField(c *ui.Context, value *float64, lo, hi, step, width float32) {
+func numField(c *ui.Context, value *float64, lo, hi, step, width float32, label ...string) {
 	const h = 32
 	const stepperW = float32(20)
 	fieldW := width - stepperW
@@ -635,6 +635,12 @@ func numField(c *ui.Context, value *float64, lo, hi, step, width float32) {
 	box.Children(func() {
 		in := ui.TextInput(c, text).Width(fieldW).Height(h).TextAlign(ui.Center).
 			Border(0, ui.Color{}).Background(ui.Color{})
+		// 可访问名:数字框本身只有一个数字,不挂 Label 时读屏念的是
+		// "编辑框 1",而同一屏里有四五个这样的框,用户不知道自己在改
+		// 哪一个参数。标签写在旁边的文字不进无障碍树,必须挂到控件上。
+		if len(label) > 0 && label[0] != "" {
+			in = in.Label(label[0])
+		}
 		if in.Changed() {
 			if v, err := strconv.ParseFloat(strings.TrimSpace(*text), 64); err == nil {
 				*value = clamp(v, float64(lo), float64(hi))
@@ -765,7 +771,7 @@ func intField(c *ui.Context, label string, out *string, lo, hi, def int, width f
 // no longer fit side by side: the control used to run off the pane's edge.
 // Below the breakpoint the label moves above its controls, which then take
 // the full width, so nothing is cut off at any pane width.
-func (r *guiRule) paramsEditor(c *ui.Context, t *ui.Theme, w float32) {
+func (r *guiRule) paramsEditor(c *ui.Context, t *ui.Theme, w float32, invalid bool, errText string) {
 	const labelW, labelGap = float32(96), float32(8)
 	// Side by side needs the label, the gap, and room for a usable control.
 	stacked := w < labelW+labelGap+150
@@ -800,21 +806,36 @@ func (r *guiRule) paramsEditor(c *ui.Context, t *ui.Theme, w float32) {
 			ctl()
 		})
 	}
-	ui.Column(c).FillWidth().Gap(10).Children(func() { r.paramsFields(c, t, pline, fit, stacked) })
+	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		r.paramsFields(c, t, pline, fit, stacked, invalid, errText)
+	})
 }
 
 // paramsFields is the per-kind body of the form: one pline call per
 // parameter. Split out so paramsEditor stays about layout.
-func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label string, ctl func()), fit func(float32) float32, stacked bool) {
+func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label string, ctl func()), fit func(float32) float32, stacked bool, invalid bool, errText string) {
+	// markInvalid 把"这一步算不出来"标到控件本身(aria-invalid + 错误
+	// 说明),而不是只在外层红条里说一句:红条在右栏、控件在中栏,
+	// 用户得自己把"第 2 步"映射回编辑器里的哪一格。
+	markInvalid := func(e ui.Element) ui.Element {
+		if invalid {
+			return e.Invalid(true).Error(errText)
+		}
+		return e
+	}
 	key, _ := kindByLabel[r.kind]
 	switch key {
 	case "pinyin", "sanitize", "unfilter", "romaji":
 		pline("参数", func() { ui.Text(c, "此步骤无参数").TextColor(t.TextMuted) })
 	case "filter":
-		pline("匹配通配符", func() { ui.TextInput(c, &r.pattern).Placeholder("如 *.mp3").FillWidth() })
-		pline("排除匹配项", func() { ui.Switch(c, &r.invert) })
+		pline("匹配通配符", func() {
+			markInvalid(ui.TextInput(c, &r.pattern).Placeholder("如 *.mp3").Label("匹配通配符").FillWidth())
+		})
+		pline("排除匹配项", func() { ui.Switch(c, &r.invert).Label("排除匹配项") })
 	case "scope":
-		pline("选取范围", func() { ui.Select(c, &r.scopeSel, []string{"文件名", "扩展名", "整体"}).Width(fit(160)) })
+		pline("选取范围", func() {
+			markInvalid(ui.Select(c, &r.scopeSel, []string{"文件名", "扩展名", "整体"}).Width(fit(160)).Label("选取范围"))
+		})
 	case "replace":
 		pline("查找", func() {
 			// touched 记"用户动过这一格没有"。
@@ -828,7 +849,7 @@ func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label stri
 			// 碰过又清空 → 才是红的。同样的信息,但"还没开始"和
 			// "填错了"不再长成一个样子。
 			ui.Column(c).Gap(4).Children(func() {
-				in := ui.TextInput(c, &r.oldStr).Placeholder("查找").FillWidth()
+				in := markInvalid(ui.TextInput(c, &r.oldStr).Placeholder("查找").Label("查找").FillWidth())
 				// 输入框一有内容就说明碰过了;清空之后 touched 仍留着,
 				// 所以"先填再删"能正确落进红色那一档。
 				if r.oldStr != "" {
@@ -849,46 +870,58 @@ func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label stri
 							FontSize(12).TextColor(t.Danger).SingleLine()
 					} else {
 						ui.Text(c, "填上要查找的内容，这一步才会生效。").
-							FontSize(12).TextColor(t.TextMuted).SingleLine()
+							FontSize(12).TextColor(t.TextMuted)
 					}
 				}
 			})
 		})
-		pline("替换为", func() { ui.TextInput(c, &r.newStr).Placeholder("替换为").FillWidth() })
-		pline("正则", func() { ui.Switch(c, &r.regex) })
+		pline("替换为", func() {
+			markInvalid(ui.TextInput(c, &r.newStr).Placeholder("替换为").Label("替换为").FillWidth())
+		})
+		pline("正则", func() { ui.Switch(c, &r.regex).Label("正则") })
 	case "template":
 		pline("模板", func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.TextInput(c, &r.tpl).Placeholder("<META:author> - <META:title><.EXT>").FillWidth()
+				markInvalid(ui.TextInput(c, &r.tpl).Placeholder("<META:author> - <META:title><.EXT>").Label("模板").FillWidth())
 				varPicker(c, &r.tpl)
 			})
 		})
 	case "case":
-		pline("转换方式", func() { ui.Select(c, &r.caseMode, []string{"大写", "小写", "标题"}).Width(fit(160)) })
+		pline("转换方式", func() {
+			ui.Select(c, &r.caseMode, []string{"大写", "小写", "标题"}).Width(fit(160)).Label("转换方式")
+		})
 	case "insert":
 		pline("插入位置", func() {
-			ui.Select(c, &r.insMode, []string{"文件名前", "文件名后", "指定位置"}).Width(fit(160))
+			ui.Select(c, &r.insMode, []string{"文件名前", "文件名后", "指定位置"}).Width(fit(160)).Label("插入位置")
 		})
 		if r.insMode == "指定位置" {
-			pline("第几个字符", func() { numField(c, &r.pos, 1, 9999, 1, fit(90)) })
+			pline("第几个字符", func() { numField(c, &r.pos, 1, 9999, 1, fit(90), "第几个字符") })
 		}
-		pline("插入文本", func() { ui.TextInput(c, &r.text).Placeholder("插入文本").FillWidth() })
+		pline("插入文本", func() {
+			markInvalid(ui.TextInput(c, &r.text).Placeholder("插入文本").Label("插入文本").FillWidth())
+		})
 	case "delete":
-		pline("从第几个字符", func() { numField(c, &r.pos, 1, 9999, 1, fit(90)) })
-		pline("删除数量", func() { numField(c, &r.count, 1, 9999, 1, fit(90)) })
+		pline("从第几个字符", func() { numField(c, &r.pos, 1, 9999, 1, fit(90), "从第几个字符") })
+		pline("删除数量", func() { numField(c, &r.count, 1, 9999, 1, fit(90), "删除数量") })
 	case "truncate":
-		pline("保留长度", func() { numField(c, &r.maxLen, 1, 9999, 1, fit(90)) })
+		pline("保留长度", func() { numField(c, &r.maxLen, 1, 9999, 1, fit(90), "保留长度") })
 	case "ext":
-		pline("新扩展名", func() { ui.TextInput(c, &r.newExt).Placeholder("空=删除扩展名").FillWidth() })
+		pline("新扩展名", func() {
+			markInvalid(ui.TextInput(c, &r.newExt).Placeholder("空=删除扩展名").Label("新扩展名").FillWidth())
+		})
 	case "seq":
-		pline("编号类型", func() { ui.Select(c, &r.numBase, []string{"数字", "字母"}).Width(fit(120)) })
+		pline("编号类型", func() {
+			markInvalid(ui.Select(c, &r.numBase, []string{"数字", "字母"}).Width(fit(120)).Label("编号类型"))
+		})
 		if r.numBase == "字母" {
-			pline("大小写", func() { ui.Select(c, &r.numCase, []string{"大写", "小写"}).Width(fit(120)) })
+			pline("大小写", func() {
+				ui.Select(c, &r.numCase, []string{"大写", "小写"}).Width(fit(120)).Label("大小写")
+			})
 		} else {
-			pline("不足位补齐", func() { numField(c, &r.seqWidth, 1, 9, 1, fit(90)) })
+			pline("不足位补齐", func() { numField(c, &r.seqWidth, 1, 9, 1, fit(90), "不足位补齐") })
 		}
 		pline("分组方式", func() {
-			ui.Select(c, &r.numGroup, []string{"不分组", "按扩展名", "按文件夹"}).Width(fit(180))
+			ui.Select(c, &r.numGroup, []string{"不分组", "按扩展名", "按文件夹"}).Width(fit(180)).Label("分组方式")
 		})
 		// 起始 / 步长:并排时是一行两组(中间一个 "/"),窄栏下拆成
 		// 两行、各带自己的标签。
@@ -898,25 +931,27 @@ func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label stri
 		// 读者看到的是 [1] 换行 [1],只能靠记住左边那个是起始。
 		// 拆开之后两行各自完整:"起始 1" / "步长 1"。
 		if stacked {
-			pline("起始", func() { numField(c, &r.seqStart, -9999, 999999, 1, fit(90)) })
-			pline("步长", func() { numField(c, &r.seqStep, -999, 999, 1, fit(90)) })
+			pline("起始", func() { numField(c, &r.seqStart, -9999, 999999, 1, fit(90), "起始") })
+			pline("步长", func() { numField(c, &r.seqStep, -999, 999, 1, fit(90), "步长") })
 		} else {
 			pline("起始 / 步长", func() {
-				numField(c, &r.seqStart, -9999, 999999, 1, fit(70))
+				numField(c, &r.seqStart, -9999, 999999, 1, fit(70), "起始")
 				ui.Text(c, "/").TextColor(t.TextMuted)
-				numField(c, &r.seqStep, -999, 999, 1, fit(70))
+				numField(c, &r.seqStep, -999, 999, 1, fit(70), "步长")
 			})
 		}
-		pline("编号模板", func() { ui.TextInput(c, &r.numTpl).Placeholder("如 第<N>话_<NAME><.EXT>，空=追加").FillWidth() })
+		pline("编号模板", func() {
+			markInvalid(ui.TextInput(c, &r.numTpl).Placeholder("如 第<N>话_<NAME><.EXT>，空=追加").Label("编号模板").FillWidth())
+		})
 	case "nfo":
 		pline("命名模板", func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.TextInput(c, &r.tpl).Placeholder("空=<剧名 - S01E01 - 标题>").FillWidth()
+				markInvalid(ui.TextInput(c, &r.tpl).Placeholder("空=<剧名 - S01E01 - 标题>").Label("命名模板").FillWidth())
 				varPicker(c, &r.tpl)
 			})
 		})
 		pline("NFO 文件", func() {
-			ui.TextInput(c, &r.nfoFile).Placeholder("留空=同文件夹的 .nfo；或填某个 .nfo 的完整路径").FillWidth()
+			markInvalid(ui.TextInput(c, &r.nfoFile).Placeholder("留空=同文件夹的 .nfo；或填某个 .nfo 的完整路径").Label("NFO 文件").FillWidth())
 		})
 	}
 }

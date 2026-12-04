@@ -38,14 +38,30 @@ func TestSplitWidthsSurviveRestart(t *testing.T) {
 }
 
 // 没有存过宽度时仍然用默认值，不能被 0 顶成"两栏都没有宽度"。
+// 900 宽(最小窗口)下中栏默认 330:更窄的窗口不再按比例缩。
 func TestSplitFallsBackToDefaults(t *testing.T) {
 	a := splitSettingsApp(t, defaultSettings())
 
-	tt := ui.NewTester(a.view, 1400, 800)
+	tt := ui.NewTester(a.view, 900, 800)
 	tt.Frame()
 
 	if a.splitL != 220 || a.splitM != 330 {
 		t.Fatalf("没有存过宽度时应当用 220/330,实际 %v/%v", a.splitL, a.splitM)
+	}
+}
+
+// 宽窗口里中栏不能锁死在 330:2300px 下右栏吃掉一千多,而参数胶囊
+// 明明有空间却按 330 算宽度提前省略。默认宽度跟着窗口走,夹在
+// [330, 560]。
+func TestWideWindowGivesMiddlePaneRoom(t *testing.T) {
+	a := splitSettingsApp(t, defaultSettings())
+	tt := ui.NewTester(a.view, 2300, 900)
+	tt.Frame()
+	if a.splitM <= 330 {
+		t.Fatalf("2300 宽窗口里中栏仍是 %v:参数胶囊会在还有大片空白时被省略", a.splitM)
+	}
+	if a.splitM > 560 {
+		t.Fatalf("中栏 %v 超过上限 560,右栏被挤得太窄", a.splitM)
 	}
 }
 
