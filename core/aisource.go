@@ -709,11 +709,66 @@ func readEXIFFields(path string) map[string]string {
 	n, _ := io.ReadFull(f, head)
 	head = head[:n]
 
-	i := bytes.Index(head, []byte("Exif\x00\x00"))
-	if i < 0 {
+	// JPEG 的 APP1 段(以及少数把它整段塞进别的容器的格式)以
+	// "Exif\x00\x00" 开头,后面紧跟一份 TIFF 结构。
+	if i := bytes.Index(head, []byte("Exif\x00\x00")); i >= 0 {
+		return exifFields(head[i+6:])
+	}
+	// 原生 TIFF / DNG:文件本身就是一份 TIFF,头两个字节就是字节序标记。
+	if isTIFFHead(head) {
+		return exifFields(head)
+	}
+	// PNG 的 eXIf 块(png 1.6+ 规范)。载荷同样是一份裸 TIFF 结构,
+	// 不是 "Exif\x00\x00" 前缀——所以上面那条找不到。
+	if p := pngEXIFPayload(head); p != nil {
+		return exifFields(p)
+	}
+	return nil
+}
+
+// isTIFFHead reports whether b starts with a TIFF header: II*\x00 (little
+// endian) or MM\x00* (big endian).
+func isTIFFHead(b []byte) bool {
+	if len(b) < 8 {
+		return false
+	}
+	if b[0] == 'I' && b[1] == 'I' && b[2] == 0x2a && b[3] == 0x00 {
+		return true
+	}
+	return b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2a
+}
+
+var pngSignature = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+
+// pngEXIFPayload walks the PNG chunks in head and returns the payload of the
+// eXIf chunk, or nil. It stops at IDAT: image data can be hundreds of
+// megabytes, and eXIf always precedes it in practice (the spec allows it
+// after, but nothing writes it there).
+//
+// 每个块:4 字节长度(大端,不含长度/类型/CRC)+ 4 字节类型 + 载荷 + 4 字节 CRC。
+func pngEXIFPayload(head []byte) []byte {
+	if len(head) < len(pngSignature) || !bytes.Equal(head[:len(pngSignature)], pngSignature) {
 		return nil
 	}
-	return exifFields(head[i+6:])
+	off := len(pngSignature)
+	for off+8 <= len(head) {
+		length := int(binary.BigEndian.Uint32(head[off : off+4]))
+		typ := string(head[off+4 : off+8])
+		dataStart := off + 8
+		if length < 0 || dataStart+length > len(head) {
+			// 块跨过了我们读到的 64 KB:不追下去,按"没有 EXIF"处理。
+			// 追加读取一整张图只为找一个通常在前几百字节的块不值得。
+			return nil
+		}
+		switch typ {
+		case "eXIf":
+			return head[dataStart : dataStart+length]
+		case "IDAT", "IEND":
+			return nil
+		}
+		off = dataStart + length + 4 // + CRC
+	}
+	return nil
 }
 
 // exifFields 只解析 IFD0 与 ExifIFD 里的 ASCII 字符串字段,够定位机型和时间。

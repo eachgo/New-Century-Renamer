@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,8 +56,16 @@ type result struct {
 
 func run(t *testing.T, dir string, args ...string) result {
 	t.Helper()
+	return runEnv(t, dir, nil, args...)
+}
+
+// runEnv is run with extra environment variables. The process gets the test's
+// own environment plus env, so PATH and friends still work.
+func runEnv(t *testing.T, dir string, env []string, args ...string) result {
+	t.Helper()
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
@@ -542,5 +552,76 @@ func TestCLIUndoListAndSteps(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, want)); err != nil {
 			t.Fatalf("%s 应存在: %v", want, err)
 		}
+	}
+}
+
+// PNG 视觉输入必须在"生产二进制"里也能工作。
+//
+// 这条测试故意在 cmd/ 里跑,而 cmd/ 的任何 _test.go 都不导入
+// image/png:之前 PNG 解码器只被 core 的测试文件注册,测试全绿,但
+// 编出来的 ncreamer 一旦遇到 .png 就解码失败、静默退回纯文本——用户
+// 打开视觉模式却拿不到图片,而日志里什么都没有。
+func TestVisionSendsPNGFromRealBinary(t *testing.T) {
+	var gotImage bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		for _, m := range req.Messages {
+			var parts []struct {
+				Type     string `json:"type"`
+				ImageURL struct {
+					URL string `json:"url"`
+				} `json:"image_url"`
+			}
+			if json.Unmarshal(m.Content, &parts) != nil {
+				continue
+			}
+			for _, p := range parts {
+				if p.Type == "image_url" && strings.HasPrefix(p.ImageURL.URL, "data:image/jpeg;base64,") {
+					gotImage = true
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": "照片名"}}},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	// 真 PNG 字节:1×1 的 RGBA。用常量而不是 image/png,正是为了让
+	// 这条测试不替生产代码注册解码器。
+	pngBytes := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+		0x00, 0x00, 0x00, 0x0a, 'I', 'D', 'A', 'T',
+		0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+		0x0d, 0x0a, 0x2d, 0xb4,
+		0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := os.WriteFile(filepath.Join(dir, "photo.png"), pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"NCREAMER_AI_BASE=" + srv.URL + "/v1",
+		"NCREAMER_AI_KEY=k",
+		"NCREAMER_AI_MODEL=m",
+		"NCREAMER_AI_TIMEOUT=10",
+		"NCREAMER_AI_VISION=1",
+	}
+	r := runEnv(t, dir, env, "-r", "template=<AI:起名><.EXT>", "photo.png")
+	if r.code != 0 {
+		t.Fatalf("退出码 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	if !gotImage {
+		t.Fatalf("生产二进制没有发出 image_url:PNG 解码器可能没编进去\n%s%s", r.stdout, r.stderr)
 	}
 }

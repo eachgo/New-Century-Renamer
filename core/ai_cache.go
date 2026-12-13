@@ -5,14 +5,16 @@ import (
 	"encoding/base64"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
+	_ "image/png" // 注册 PNG 解码器:aiVisionDataURL 会解码 .png
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"golang.org/x/image/draw"
-	_ "golang.org/x/image/webp" // 注册 webp 解码器；png/jpeg 由标准库注册
+	_ "golang.org/x/image/webp" // 注册 webp 解码器
 )
 
 // AI 结果缓存。
@@ -187,7 +189,11 @@ func aiVisionDataURL(path string) (string, bool) {
 		}
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
+	// 先铺白底再叠图:JPEG 没有 alpha 通道,透明像素编出来就是黑的。
+	// 一张白底 logo 的 PNG 会变成"黑底白字"发给模型,那和原图不是一回事。
+	// draw.Over 把半透明边缘也混到白底上,而不是留下预乘后的黑边。
+	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 	// 质量从 80 开始降:JPEG 体积对质量很敏感,降到 40 还超标才认输。
 	for _, q := range []int{80, 70, 60, 50, 40} {
 		var buf bytes.Buffer

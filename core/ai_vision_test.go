@@ -347,3 +347,60 @@ func TestAIVisionDecodeFailureFallsBack(t *testing.T) {
 		t.Fatalf("降级后 user.content 应是纯字符串: %v", err)
 	}
 }
+
+// 透明 PNG 编成 JPEG 之后不能变成黑底。
+//
+// JPEG 没有 alpha 通道。直接 draw.Src 缩放到 RGBA 再编码时,透明像素
+// 的 RGB 是 0(全透明黑),编出来就是"黑底白字"——一张白底 logo 会
+// 以完全不同的样子发给模型,而模型看的是像素,不是文件名。
+func TestAIVisionTransparentPNGStaysWhite(t *testing.T) {
+	ClearAICache()
+	SetAIVision(true)
+	t.Cleanup(func() { SetAIVision(false) })
+
+	// 左上 3/4 透明,右下 1/4 不透明红:既验透明区变白,也验实体区还在。
+	const w, h = 64, 64
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x < w/2 && y < h/2 {
+				img.Set(x, y, color.RGBA{0, 0, 0, 0}) // 全透明
+				continue
+			}
+			img.Set(x, y, color.RGBA{220, 30, 30, 255})
+		}
+	}
+	p := filepath.Join(t.TempDir(), "logo.png")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	url, ok := aiVisionDataURL(p)
+	if !ok {
+		t.Fatal("透明 PNG 应当能编出 data URL")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "data:image/jpeg;base64,"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 透明区中心应当接近纯白。留一点余量给 JPEG 压缩与缩放采样。
+	r, g, b, _ := out.At(4, 4).RGBA()
+	if r>>8 < 240 || g>>8 < 240 || b>>8 < 240 {
+		t.Fatalf("透明区域编成了 (R,G,B)=(%d,%d,%d),应接近纯白", r>>8, g>>8, b>>8)
+	}
+	// 实体区必须还是红的:铺白底不能把整张图洗白。
+	r, g, b, _ = out.At(w-8, h-8).RGBA()
+	if r>>8 < 150 || g>>8 > 120 || b>>8 > 120 {
+		t.Fatalf("不透明区域变成了 (%d,%d,%d),应仍是红色", r>>8, g>>8, b>>8)
+	}
+}

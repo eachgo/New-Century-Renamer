@@ -610,6 +610,13 @@ type ApplyReport struct {
 	Failed    int // 这一轮试过但失败了(目标已存在、rename 报错)
 	Skipped   int // 进来就带着上一轮的错误,这一轮没试
 	Unchanged int // 新旧名字一样,不需要动
+	// Ops 是这一轮真正改成的那些更名,按执行顺序。
+	//
+	// core 不再往 stdout 打印"* old => new":那是 CLI 的界面,不是
+	// 改名引擎的输出。GUI 把 stdout 当垃圾、CLI 的 -json 得把它静音,
+	// 两边都在为一句进度行打补丁。现在由调用方决定怎么呈现——CLI 拿
+	// 这份 Ops 打文本,GUI 不看它。
+	Ops []RenameOp
 }
 
 // ApplyPlanProgress is ApplyPlan with a progress callback: it is called once
@@ -685,7 +692,6 @@ func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total 
 		op.Applied = true
 		rep.Renamed++
 		ops = append(ops, *op)
-		fmt.Printf("* %s => %s\n", old, op.NewName)
 		// 每成功一个就先写一条增量日志。整批日志要到循环结束才写,程序
 		// 中途被杀时这几个文件否则就再没有可撤销的记录了。
 		if journaling {
@@ -699,6 +705,8 @@ func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total 
 	if progress != nil {
 		progress(len(plan), len(plan))
 	}
+	// 调用方要的那份"到底改了哪几个"在每一条出口上都得在。
+	rep.Ops = ops
 	// 只有真的改了东西才写日志。全失败时照常写会覆盖上一批的撤销记录,
 	// 用户既被"成功 0 失败 7"之外什么也没发生安抚,又失去了唯一的退路。
 	if len(ops) == 0 {

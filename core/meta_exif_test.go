@@ -16,6 +16,21 @@ import (
 // 断言里的常量，而失败信息指向的是夹具而不是被测代码。
 func exifJPEG(t *testing.T, make_, model, dateTimeOriginal string) []byte {
 	t.Helper()
+	tiff := exifTIFF(t, make_, model, dateTimeOriginal)
+	var jpg bytes.Buffer
+	jpg.Write([]byte{0xFF, 0xD8}) // SOI
+	app1 := append([]byte("Exif\x00\x00"), tiff...)
+	jpg.Write([]byte{0xFF, 0xE1})
+	binary.Write(&jpg, binary.BigEndian, uint16(len(app1)+2))
+	jpg.Write(app1)
+	jpg.Write([]byte{0xFF, 0xD9}) // EOI
+	return jpg.Bytes()
+}
+
+// exifTIFF builds the TIFF structure the three containers share: a JPEG APP1
+// payload, a bare .tif file, and a PNG eXIf chunk are all this same blob.
+func exifTIFF(t *testing.T, make_, model, dateTimeOriginal string) []byte {
+	t.Helper()
 
 	le := binary.LittleEndian
 	// TIFF 布局（小端）：头 8 字节，IFD0 紧跟其后，然后是 IFD0 的
@@ -73,16 +88,7 @@ func exifJPEG(t *testing.T, make_, model, dateTimeOriginal string) []byte {
 	buf.WriteString(dateTimeOriginal)
 	buf.WriteByte(0)
 
-	tiff := buf.Bytes()
-
-	var jpg bytes.Buffer
-	jpg.Write([]byte{0xFF, 0xD8}) // SOI
-	app1 := append([]byte("Exif\x00\x00"), tiff...)
-	jpg.Write([]byte{0xFF, 0xE1})
-	binary.Write(&jpg, binary.BigEndian, uint16(len(app1)+2))
-	jpg.Write(app1)
-	jpg.Write([]byte{0xFF, 0xD9}) // EOI
-	return jpg.Bytes()
+	return buf.Bytes()
 }
 
 func writeFixture(t *testing.T, name string, b []byte) string {
@@ -155,5 +161,104 @@ func TestParseEXIFTime(t *testing.T) {
 	}
 	if got, ok := parseEXIFTime("2021-05-06"); !ok || got.Year() != 2021 {
 		t.Fatalf("应容忍 YYYY-MM-DD, got %v ok=%v", got, ok)
+	}
+}
+
+// pngWithEXIF 造一张"签名 + eXIf 块 + IHDR + IEND"的最小 PNG。不解像素,
+// 只为了走 chunk 扫描:PNG 的 EXIF 在 eXIf 块里,载荷是裸 TIFF。
+func pngWithEXIF(t *testing.T, tiff []byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	b.Write(pngSignature)
+	writeChunk := func(typ string, data []byte) {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(data)))
+		b.Write(n[:])
+		b.WriteString(typ)
+		b.Write(data)
+		// CRC 不重要:解析器不校验,这里写零。
+		b.Write([]byte{0, 0, 0, 0})
+	}
+	writeChunk("eXIf", tiff)
+	// 一个最小 IHDR(宽高各 1、8 位、RGBA),让夹具看起来像真的 PNG。
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 1)
+	binary.BigEndian.PutUint32(ihdr[4:8], 1)
+	ihdr[8], ihdr[9] = 8, 6
+	writeChunk("IHDR", ihdr)
+	writeChunk("IEND", nil)
+	return b.Bytes()
+}
+
+// 原生 TIFF/DNG:文件头就是 TIFF 字节序标记,没有 "Exif" 前缀。
+func TestExtractMetaNativeTIFF(t *testing.T) {
+	tiff := exifTIFF(t, "Fujifilm", "X-T4", "2020:07:08 09:10:11")
+	p := writeFixture(t, "shot.tif", tiff)
+	m := ExtractMeta(p)
+	if m == nil {
+		t.Fatal("原生 TIFF 应读出元数据")
+	}
+	if m["camera"] != "X-T4" || m["make"] != "Fujifilm" {
+		t.Fatalf("机型/厂商不对: %v", m)
+	}
+	if m["date"] != "2020-07-08" {
+		t.Fatalf("META:date 不对: %q", m["date"])
+	}
+}
+
+// 大端 TIFF(MM\x00*)也要认。
+func TestExtractMetaNativeTIFFBigEndian(t *testing.T) {
+	be := binary.BigEndian
+	var b bytes.Buffer
+	b.WriteString("MM")
+	binary.Write(&b, be, uint16(42))
+	binary.Write(&b, be, uint32(8))
+	binary.Write(&b, be, uint16(1))
+	binary.Write(&b, be, uint16(0x0110)) // Model
+	binary.Write(&b, be, uint16(2))
+	binary.Write(&b, be, uint32(5))
+	binary.Write(&b, be, uint32(26))
+	binary.Write(&b, be, uint32(0))
+	b.WriteString("BE-X")
+	b.WriteByte(0)
+	p := writeFixture(t, "big.tiff", b.Bytes())
+	if m := ExtractMeta(p); m["model"] != "BE-X" {
+		t.Fatalf("大端 TIFF 应读出 Model, got %v", m)
+	}
+}
+
+// PNG 的 eXIf 块(png 1.6+)。载荷是裸 TIFF,没有 "Exif" 前缀。
+func TestExtractMetaPNGEXIFChunk(t *testing.T) {
+	tiff := exifTIFF(t, "Sony", "ILCE-7M4", "2023:04:05 06:07:08")
+	p := writeFixture(t, "shot.png", pngWithEXIF(t, tiff))
+	m := ExtractMeta(p)
+	if m == nil {
+		t.Fatal("带 eXIf 块的 PNG 应读出元数据")
+	}
+	if m["camera"] != "ILCE-7M4" {
+		t.Fatalf("META:camera 不对: %q", m["camera"])
+	}
+	if m["date"] != "2023-04-05" {
+		t.Fatalf("META:date 不对: %q", m["date"])
+	}
+}
+
+// 只有签名、没有 eXIf 的 PNG 不能凭空造出元数据。
+func TestExtractMetaPNGWithoutEXIFChunk(t *testing.T) {
+	var b bytes.Buffer
+	b.Write(pngSignature)
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 1)
+	binary.BigEndian.PutUint32(ihdr[4:8], 1)
+	ihdr[8], ihdr[9] = 8, 6
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], 13)
+	b.Write(n[:])
+	b.WriteString("IHDR")
+	b.Write(ihdr)
+	b.Write([]byte{0, 0, 0, 0})
+	p := writeFixture(t, "plain2.png", b.Bytes())
+	if m := ExtractMeta(p); m != nil {
+		t.Fatalf("没有 eXIf 块应返回 nil, got %v", m)
 	}
 }
