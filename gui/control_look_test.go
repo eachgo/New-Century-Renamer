@@ -149,11 +149,9 @@ func TestButtonHelpersReallyDisable(t *testing.T) {
 
 	// 按不动的样子只能有一副面孔:无框按钮落到 softButton,带框的落到
 	// frameButton,都不许自己再拼一套颜色。
-	src, err = os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body = string(src)
+	// 按钮辅助函数在拆分后住 view_statusbar.go；它们的外观必须仍然只有
+	// 两副面孔,不许借搬家之机自己长出一套。
+	body = mustRead(t, "view_statusbar.go")
 	want := map[string]string{
 		"tonalButton":    "softButton(c, label, enabled)",
 		"plainButton":    "softButton(c, label, enabled)",
@@ -196,7 +194,7 @@ func TestNoBareButtonsRemain(t *testing.T) {
 // 静止时没有轮廓,悬停才亮起主题色描边——描边是"能点"的信号,而它只在
 // 悬停时出现,所以静止的卡片读成瓦片而不是按钮。
 func TestCardsDoNotLookLikeButtons(t *testing.T) {
-	for _, f := range []string{"main.go", "flows.go"} {
+	for _, f := range []string{"view_steps.go", "flows.go"} {
 		src, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

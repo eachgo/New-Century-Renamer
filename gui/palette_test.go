@@ -149,7 +149,9 @@ func TestTitlesAreBoldNotJustBigger(t *testing.T) {
 	if hits[18] == 0 {
 		t.Skip("当前没有 18 号字,标题档位可能变了")
 	}
-	src := mustRead(t, "main.go") + mustRead(t, "help_ui.go") + mustRead(t, "settings_ui.go")
+	// 18 号字散布在弹窗(flows/help/settings)与右栏标题里(拆分后是
+	// view_files.go 的 paneTitle),所以这些文件都要扫。
+	src := mustRead(t, "view_files.go") + mustRead(t, "help_ui.go") + mustRead(t, "settings_ui.go")
 	for _, line := range strings.Split(src, "\n") {
 		if !strings.Contains(line, "FontSize(18)") {
 			continue
@@ -162,7 +164,8 @@ func TestTitlesAreBoldNotJustBigger(t *testing.T) {
 
 // 数字列要等宽:日期、大小、序号在行与行之间竖着对齐才扫得动。
 func TestNumericTextIsTabular(t *testing.T) {
-	src := mustRead(t, "main.go")
+	// 数字列住在文件列表里(拆分后是 view_files.go)。
+	src := mustRead(t, "view_files.go")
 	// 序号列的 tnum 在 "Width(seqW)" 那一行,不是在 strconv.Itoa 那一行,
 	// 所以按"这一处文本的链式调用"找,而不是按字面量找。
 	for _, key := range []string{"f.modTime.Format(", "humanSize(f.size)", "Width(seqW).TextAlign(ui.End)"} {

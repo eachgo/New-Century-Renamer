@@ -52,11 +52,7 @@ func TestDialogsShareOnePanelStyle(t *testing.T) {
 // 现在它只是带框那一支(frameButton)的悬停变体——危险在"手要落下去"的
 // 那一刻才显现,不是常驻。
 func TestDangerButtonIsAnOutlinedVariant(t *testing.T) {
-	src, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(src)
+	body := mustRead(t, "view_statusbar.go")
 	start := strings.Index(body, "func dangerButton(")
 	if start < 0 {
 		t.Fatal("找不到 dangerButton")

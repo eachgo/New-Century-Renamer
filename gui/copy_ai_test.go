@@ -214,7 +214,8 @@ func TestAIFieldPlaceholdersMatchCoreDefaults(t *testing.T) {
 // 守的是"注释与实现别脱节"——这里的注释早就写了"SingleLine 才能让
 // Ellipsis 生效",而代码一度没有调它。
 func TestParamChipStaysOnOneLine(t *testing.T) {
-	src := mustRead(t, "main.go")
+	// 参数胶囊住在步骤行里(拆分后是 view_steps.go)。
+	src := mustRead(t, "view_steps.go")
 	// 两处(流程行与普通行)都必须是 MaxWidth + SingleLine + Shrink 三件套。
 	// 上限是动态的 chipMax(按行宽推算),不再是写死的 150——写死 150 会让
 	// README 截图里那个模板参数在行还有空位时就被截成 `<META:aut…`。
