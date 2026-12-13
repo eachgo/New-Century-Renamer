@@ -84,27 +84,6 @@ func buildResult(applied bool, plan []core.RenameOp, rep *core.ApplyReport, errs
 	return res
 }
 
-// withStdoutSilenced 在 fn 运行期间把 os.Stdout 指向系统空设备。
-//
-// core 在执行阶段会直接 fmt.Printf("* old => new")——那是给人看的进度,
-// 但 -json 的输出必须是一份能被 json.Unmarshal 完整吃下的文档。把这段
-// 进度混进 JSON 里,调用方拿到的是"看起来像 JSON 但解析失败"的文本。
-// fmt.Printf 每次都查 os.Stdout,所以换掉它就能静音,恢复后照常输出。
-func withStdoutSilenced(fn func()) {
-	orig := os.Stdout
-	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		fn()
-		return
-	}
-	os.Stdout = devnull
-	defer func() {
-		os.Stdout = orig
-		devnull.Close()
-	}()
-	fn()
-}
-
 func emitJSON(res jsonResult) {
 	b, err := json.MarshalIndent(res, "", "  ")
 	if err != nil {

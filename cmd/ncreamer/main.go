@@ -116,11 +116,7 @@ func main() {
 				emitJSON(buildResult(false, plan, nil, errs))
 				return
 			}
-			var rep core.ApplyReport
-			var applyErr error
-			withStdoutSilenced(func() {
-				rep, applyErr = core.ApplyPlanReport(plan, *journal, nil)
-			})
+			rep, applyErr := core.ApplyPlanReport(plan, *journal, nil)
 			emitJSON(buildResult(true, plan, &rep, append(errs, applyErr)))
 			os.Exit(exitCodeFor(rep, applyErr))
 		}
@@ -170,6 +166,12 @@ func main() {
 		rep, err := core.UndoJournalSteps(*journal, *steps)
 		if err != nil {
 			fatal(err)
+		}
+		for _, op := range rep.Ops {
+			fmt.Printf("* %s => %s\n", filepath.Join(op.Dir, op.NewName), op.OldName)
+		}
+		if len(rep.Restored) > 0 && len(rep.Failed) == 0 {
+			fmt.Printf("已撤销 %d 个更名\n", len(rep.Restored))
 		}
 		if len(rep.Failed) > 0 {
 			// 部分失败:退回去的那几个已经退了,失败的要逐条说清楚。
@@ -246,11 +248,7 @@ func main() {
 			emitJSON(buildResult(false, plan, nil, runErrs))
 			return
 		}
-		var rep core.ApplyReport
-		var applyErr error
-		withStdoutSilenced(func() {
-			rep, applyErr = core.ApplyPlanReport(plan, journal, nil)
-		})
+		rep, applyErr := core.ApplyPlanReport(plan, journal, nil)
 		emitJSON(buildResult(true, plan, &rep, append(runErrs, applyErr)))
 		os.Exit(exitCodeFor(rep, applyErr))
 	}
@@ -311,6 +309,12 @@ func applyAndReport(plan []core.RenameOp, journal string) int {
 			return 1
 		}
 		return 0
+	}
+	// core 不再自己往 stdout 打进度行:它只回一份 Ops。这里是 CLI 的
+	// 界面,进度行归它打——GUI 把 stdout 当垃圾,core 替它打等于替一个
+	// 不存在的用户写日志。
+	for _, op := range rep.Ops {
+		fmt.Printf("* %s => %s\n", filepath.Join(op.Dir, op.OldName), op.NewName)
 	}
 	fmt.Printf("已执行：%s\n", summarizeApply(rep))
 	fmt.Printf("日志写入 %s；可用 `ncreamer undo -journal %s` 撤销\n", journal, journal)

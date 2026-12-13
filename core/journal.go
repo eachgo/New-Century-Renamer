@@ -432,6 +432,9 @@ func JournalCount(path string) int {
 type UndoReport struct {
 	Restored []string // 已成功退回旧名的那些"新名字"
 	Failed   []string // 没退成的,格式 "新名字 (原因)"
+	// Ops 是真正退回去的那些记录,按执行顺序。CLI 用它打
+	// "* 新名 => 旧名";core 自己不再往 stdout 写进度行。
+	Ops []RenameOp
 }
 
 // UndoError reports a rollback that restored some files and failed on
@@ -478,7 +481,7 @@ func sameFilePaths(a, b string) bool {
 // os.Rename on Windows replaces an existing target, so a blind rename here
 // would destroy whatever the user created in the meantime.
 func UndoJournalReport(path string) (UndoReport, error) {
-	return undoJournalSteps(path, 1)
+	return undoJournalOne(path)
 }
 
 // UndoJournalSteps 连续回退栈顶的 N 批(默认 1)。每批都走和
@@ -491,9 +494,10 @@ func UndoJournalSteps(path string, steps int) (UndoReport, error) {
 	var total UndoReport
 	var lastErr error
 	for i := 0; i < steps; i++ {
-		rep, err := undoJournalSteps(path, 1)
+		rep, err := undoJournalOne(path)
 		total.Restored = append(total.Restored, rep.Restored...)
 		total.Failed = append(total.Failed, rep.Failed...)
+		total.Ops = append(total.Ops, rep.Ops...)
 		if err != nil {
 			lastErr = err
 		}
@@ -510,7 +514,7 @@ func UndoJournalSteps(path string, steps int) (UndoReport, error) {
 	return total, lastErr
 }
 
-func undoJournalSteps(path string, _ int) (UndoReport, error) {
+func undoJournalOne(path string) (UndoReport, error) {
 	var rep UndoReport
 	top, fromPartial, err := readTopJournal(path)
 	if err != nil {
@@ -551,9 +555,9 @@ func undoJournalSteps(path string, _ int) (UndoReport, error) {
 			rep.Failed = append(rep.Failed, fmt.Sprintf("%s (%v)", op.NewName, err))
 			continue
 		}
-		fmt.Printf("* %s => %s\n", cur, op.OldName)
 		n++
 		rep.Restored = append(rep.Restored, op.NewName)
+		rep.Ops = append(rep.Ops, op)
 		top.Renames[i].Applied = false
 	}
 	if n > 0 {
@@ -565,9 +569,6 @@ func undoJournalSteps(path string, _ int) (UndoReport, error) {
 		if err := popJournalTop(path, top, fromPartial, len(rep.Failed) > 0); err != nil {
 			return rep, fmt.Errorf("已撤销 %d 个，但日志未能更新：%w", n, err)
 		}
-	}
-	if len(rep.Failed) == 0 {
-		fmt.Printf("已撤销 %d 个更名\n", n)
 	}
 	return rep, nil
 }
@@ -583,7 +584,18 @@ func popJournalTop(path string, jf journalFile, fromPartial, keepBatch bool) err
 			}
 			return nil
 		}
-		return writeJournalFile(path, jf)
+		// 部分失败时留在栈里的那一批已经翻成 applied:false。它必须写回
+		// History 的栈顶,否则 syncTop 会用 History 里那份**旧的**
+		// Renames 覆盖 jf.Renames——退回去的文件重新变成"可撤销",
+		// 下一次撤销会把它们再退一遍,而更早的批次也还在。
+		hist := jf.batches()
+		if len(hist) == 0 {
+			hist = []journalBatch{{Time: jf.Time, Renames: jf.Renames}}
+		}
+		hist[len(hist)-1] = journalBatch{Time: hist[len(hist)-1].Time, Renames: jf.Renames}
+		out := journalFile{History: hist}
+		out.syncTop()
+		return writeJournalFile(path, out)
 	}
 	if fromPartial {
 		// 崩溃留下的那批已经退回去了,增量日志可以整个删掉。

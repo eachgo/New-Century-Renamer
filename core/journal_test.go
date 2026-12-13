@@ -604,3 +604,90 @@ func TestListJournalBatches(t *testing.T) {
 		t.Fatalf("每批 1 个文件, got %d", list[0].Count)
 	}
 }
+
+// 部分失败时留在栈里的那一批必须"缩水",而不是被旧快照覆盖。
+//
+// syncTop 的方向是 History → Time/Renames。popJournalTop 的 keepBatch
+// 分支如果只把翻过 applied:false 的 jf.Renames 交给 syncTop,写盘时会被
+// History 栈顶那份旧 Renames 覆盖:退回去的文件重新变成可撤销,下一次
+// 撤销会把它们再退一遍,更早的批次也跟着错位。
+func TestPartialUndoShrinksTopBatchInHistory(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+
+	// 第 1 批:一个文件。
+	writeFile(t, dir, "first.txt", "first")
+	if _, err := ApplyPlanReport([]RenameOp{{Dir: dir, OldName: "first.txt", NewName: "FIRST.txt"}}, journal, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 第 2 批:两个文件,其中一个撤销时会被冲突挡住。
+	writeFile(t, dir, "second.txt", "second")
+	writeFile(t, dir, "conflict.txt", "conflict")
+	plan := []RenameOp{
+		{Dir: dir, OldName: "second.txt", NewName: "second-renamed.txt"},
+		{Dir: dir, OldName: "conflict.txt", NewName: "conflict-renamed.txt"},
+	}
+	if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sum, ok := ReadJournalSummary(journal); !ok || sum.Batches != 2 {
+		t.Fatalf("应有 2 批可撤, got %+v ok=%v", sum, ok)
+	}
+
+	// 在 conflict.txt 的原位放一个不同的文件:撤销这一条会被拒绝。
+	// 名字必须和改名后的完全不同——Windows/macOS 的大小写不敏感卷上,
+	// "conflict.txt" 与 "CONFLICT.txt" 是同一个文件,造不出冲突。
+	writeFile(t, dir, "conflict.txt", "different content")
+	rep, err := UndoJournalReport(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Restored) != 1 || len(rep.Failed) != 1 {
+		t.Fatalf("应退回 1 个、失败 1 个, got %+v", rep)
+	}
+
+	// 关键断言:第 2 批现在只剩那 1 个没退成的,而不是又变回 2 个。
+	list := ListJournalBatches(journal)
+	if len(list) != 2 {
+		t.Fatalf("应仍是 2 批(第 2 批部分失败留在栈里), got %+v", list)
+	}
+	if list[0].Count != 1 {
+		t.Fatalf("栈顶那批应缩到 1 个, got %d (%+v)", list[0].Count, list)
+	}
+	sum, ok := ReadJournalSummary(journal)
+	if !ok {
+		t.Fatal("栈顶仍有 1 个待撤销")
+	}
+	if len(sum.Names) != 1 || sum.Names[0] != "conflict-renamed.txt" {
+		t.Fatalf("栈顶只剩 conflict-renamed.txt, got %v", sum.Names)
+	}
+
+	// 解决冲突后能退掉这一个,并弹栈;第 1 批仍完好可撤。
+	if err := os.Remove(filepath.Join(dir, "conflict.txt")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = UndoJournalReport(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Restored) != 1 {
+		t.Fatalf("冲突解决后应退回 1 个, got %+v", rep)
+	}
+	list = ListJournalBatches(journal)
+	if len(list) != 1 {
+		t.Fatalf("第 2 批应已弹出,只剩第 1 批, got %+v", list)
+	}
+	if list[0].Count != 1 {
+		t.Fatalf("第 1 批应完好(1 个), got %+v", list)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "FIRST.txt")); err != nil {
+		t.Fatalf("第 1 批应仍可撤, FIRST.txt 应在: %v", err)
+	}
+}
+
+func writeFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
