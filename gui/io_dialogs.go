@@ -33,6 +33,12 @@ func revealInFileManager(path string) {
 // ---- right pane: file table with drop zone ----
 
 func (a *app) addPaths(paths []string) {
+	// 清单里已经有文件夹时不能往里加文件:一批里混两种改名对象,
+	// 目录改名会让文件的路径失效。
+	if msg := listModeMismatch(a.files, false); msg != "" {
+		a.status = msg
+		return
+	}
 	seen := map[string]bool{}
 	for i := range a.files {
 		seen[a.files[i].path] = true
@@ -180,6 +186,107 @@ func (a *app) startAddFilesDialog() {
 // addFolderDialog 挑一个文件夹,把它直接里面的文件都加进来(按文件夹分组)。
 // 拖文件夹早就支持,可"挑"这条路以前只能挑文件——同一个能力两种入口,
 // 一种有、一种没有,用户只会觉得后者坏了。
+// addDirsDialog 让用户挑一个文件夹,把它的**子目录**加进清单。
+//
+// 和「添加文件夹…」是两件不同的事:那个是把文件夹里的文件加进来,
+// 这个是把文件夹本身当成改名对象。混在一起会让"改目录名"变成"改里面
+// 的文件名",而目录改名会让里面每一条路径失效——所以两者必须分开。
+func (a *app) addDirsDialog() {
+	a.busy = true
+	a.update()
+	paths, err := a.openDialog(mygo.OpenDialogOptions{
+		Parent:    a.win,
+		Title:     "选择文件夹（把它的子文件夹当改名对象）",
+		Directory: true,
+	})
+	a.finishPickAndAddDirs(paths, err)
+}
+
+func (a *app) startAddDirsDialog() {
+	if a.busy {
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		paths, err := a.openDialog(mygo.OpenDialogOptions{
+			Parent:    a.win,
+			Title:     "选择文件夹（把它的子文件夹当改名对象）",
+			Directory: true,
+		})
+		a.onUI(func() { a.finishPickAndAddDirs(paths, err) })
+	}()
+}
+
+// finishPickAndAddDirs 是目录模式的选择器收尾。和 finishPickAndAdd 分开
+// 而不是加一个布尔参数:两条路对"路径"的解释完全不同(一个展开文件、
+// 一个取子目录),合用一个函数迟早会有人漏掉那个参数。
+func (a *app) finishPickAndAddDirs(paths []string, err error) {
+	a.busy = false
+	if err != nil {
+		a.status = "选择文件夹失败：" + err.Error()
+		a.update()
+		return
+	}
+	if len(paths) == 0 {
+		a.status = ""
+		a.update()
+		return
+	}
+	a.addDirPaths(paths)
+}
+
+// addDirPaths 把给定文件夹的子目录加进清单。
+func (a *app) addDirPaths(roots []string) {
+	if msg := listModeMismatch(a.files, true); msg != "" {
+		a.status = msg
+		return
+	}
+	seen := map[string]bool{}
+	for i := range a.files {
+		seen[a.files[i].path] = true
+	}
+	before := len(a.files)
+	skipped := 0
+	for _, root := range roots {
+		root = filepath.Clean(root)
+		ents, err := os.ReadDir(root)
+		if err != nil {
+			skipped++
+			continue
+		}
+		for _, e := range ents {
+			if !e.IsDir() {
+				continue
+			}
+			p := filepath.Join(root, e.Name())
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			fi := statDirInfo(p)
+			a.nextOrder++
+			fi.order = a.nextOrder
+			a.files = append(a.files, fi)
+		}
+	}
+	if len(a.files) > before {
+		a.bumpFiles()
+	}
+	a.confirmClear = false
+	if len(a.files) > 0 {
+		a.dropClearUndo()
+	}
+	a.applied, a.appliedAt, a.appliedCount = false, time.Time{}, 0
+	if !a.hasAIStep() {
+		a.preview()
+	}
+	a.status = fmt.Sprintf("已添加 %d 个文件夹", len(a.files)-before)
+	if skipped > 0 {
+		a.status += fmt.Sprintf("，%d 个目录读不到", skipped)
+	}
+}
+
 func (a *app) addFolderDialog() {
 	a.pickAndAdd(mygo.OpenDialogOptions{
 		Parent:    a.win,

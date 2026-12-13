@@ -64,6 +64,7 @@ HI-FI 厂商开始出新的离线播放器，唱片店重新排队，有人开�
 - [x] **执行前告知 AI 请求量**：有 AI 步骤时，执行按钮旁边写着"将调用 AI N 次"，等多久、花多少心里有数
 - [x] **纯 64 位 / ARM 的现代重制**：没有 cgo，Windows/macOS 是便携包，Linux 另有 `.deb` / `.rpm`；交叉编译一份全平台通用（GUI 是原生界面，由程序自己在 GPU 上绘制，不依赖任何浏览器内核）
 - [x] **EXIF 当变量用**：拍摄时间、机型既是 AI 起名的输入，也能直接写进模板——`<META:date>`、`<META:datetime>`、`<META:camera>`、`<META:year>` / `<META:month>` / `<META:day>`
+- [x] **文件夹本身也能改名**：`ncreamer -dirs` 把目录当改名对象（不展开里面的文件），嵌套目录从深到浅执行；GUI 右栏「添加文件夹」旁的下拉是同一个入口。文件夹和文件不能混在一批里——目录改名会让里面每一条路径失效
 - [ ] 音频标签写入（目前只读不写）
 
 ---
@@ -212,6 +213,9 @@ ncreamer undo -journal .ncreamer-journal.json
 # 看看还有几批可退，或者一次连退 3 批
 ncreamer undo -journal .ncreamer-journal.json -list
 ncreamer undo -journal .ncreamer-journal.json -steps 3
+
+# 改文件夹本身的名字（不展开里面的文件；嵌套目录从深到浅）
+ncreamer -dirs -r case=lower 相册根目录/
 
 # 给脚本用：结构化输出（plan / summary / errors）
 ncreamer -json -apply -r pinyin 某目录/

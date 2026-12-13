@@ -147,6 +147,16 @@ func (a *app) dropConfirm() {
 	a.confirmAt = time.Time{}
 }
 
+// dirMode reports whether the list is a folder-rename batch, and fileMode
+// whether it is (or is still empty and could become) a file batch.
+func (a *app) dirMode() bool {
+	return len(a.files) > 0 && a.files[0].isDir
+}
+
+func (a *app) fileMode() bool {
+	return len(a.files) > 0 && !a.files[0].isDir
+}
+
 // hasAIStep reports whether any step needs the network (<AI:...>).
 func (a *app) hasAIStep() bool { return specsNeedAI(a.stepSpecs()) }
 

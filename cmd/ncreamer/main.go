@@ -53,6 +53,7 @@ func usage() {
   -apply         实际执行(默认只预览)
   -journal F     指定日志文件(默认 .ncreamer-journal.json; 仅 -apply 时写入)
   -recursive     目录参数时递归列举
+  -dirs          改名目录本身，不展开内部文件（与 -recursive 互斥）
   -json          输出结构化 JSON（applied / plan / summary / errors），便于脚本解析
   -v             版本
 
@@ -190,6 +191,7 @@ func main() {
 		apply     bool
 		journal   string
 		recursive bool
+		dirs      bool
 		showVer   bool
 		asJSON    bool
 	)
@@ -199,6 +201,7 @@ func main() {
 	fs.BoolVar(&apply, "apply", false, "实际执行")
 	fs.StringVar(&journal, "journal", ".ncreamer-journal.json", "日志文件")
 	fs.BoolVar(&recursive, "recursive", false, "递归")
+	fs.BoolVar(&dirs, "dirs", false, "改名目录本身，不展开内部文件")
 	fs.BoolVar(&showVer, "v", false, "版本")
 	fs.BoolVar(&asJSON, "json", false, "输出结构化 JSON（便于脚本解析）")
 	fs.Usage = func() { usage() }
@@ -222,6 +225,12 @@ func main() {
 		ruleArgs = append(ruleArgs, p.Rules...)
 	}
 
+	// 互斥先于 usage:两个开关同时给是用法错误,给一整屏帮助不如直接
+	// 说清它们为什么不能并存。
+	if dirs && recursive {
+		fatal(fmt.Errorf("-dirs 与 -recursive 互斥：一个要改名目录本身，一个要展开里面的文件"))
+	}
+
 	rules, err := core.ParseRules(ruleArgs)
 	if err != nil {
 		fatal(err)
@@ -236,7 +245,12 @@ func main() {
 		usage()
 		return
 	}
-	files, err := expandInputs(patterns, recursive)
+	var files []string
+	if dirs {
+		files, err = expandDirs(patterns)
+	} else {
+		files, err = expandInputs(patterns, recursive)
+	}
 	if err != nil {
 		fatal(err)
 	}
@@ -438,6 +452,67 @@ type multiFlag []string
 
 func (m *multiFlag) String() string     { return strings.Join(*m, "; ") }
 func (m *multiFlag) Set(s string) error { *m = append(*m, s); return nil }
+
+// expandDirs lists the subdirectories of the given folders, never the
+// folders themselves and never a file.
+//
+// 语义和默认模式对齐:`ncreamer -r case=lower 某目录/` 改的是"这个目录
+// 里的文件",所以 `-dirs` 改的是"这个目录里的子目录"。传进去的那个目录
+// 本身不动——它常常是用户的相册/剧集根目录,把它一起改掉会让人措手不及。
+// 想改它,就传它的父目录。
+//
+// 改名目录和改名文件是两件事:目录改名会让里面每一条路径失效,所以一次
+// 只能动目录本身。把它和文件混在一批里,先改目录之后那些文件路径全部
+// 指向不存在的位置——这正是这个开关要挡住的。
+func expandDirs(patterns []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = filepath.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	addChildren := func(dir string) error {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if e.IsDir() {
+				add(filepath.Join(dir, e.Name()))
+			}
+		}
+		return nil
+	}
+	for _, pat := range patterns {
+		if st, err := os.Stat(pat); err == nil {
+			if !st.IsDir() {
+				return nil, fmt.Errorf("-dirs 只接受目录，%s 是文件（改名文件请去掉 -dirs）", pat)
+			}
+			if err := addChildren(pat); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		matches, err := filepath.Glob(pat)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range matches {
+			if st, err := os.Stat(m); err == nil && st.IsDir() {
+				if err := addChildren(m); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("-dirs 没有找到可改名的子目录")
+	}
+	return out, nil
+}
 
 func expandInputs(patterns []string, recursive bool) ([]string, error) {
 	var out []string

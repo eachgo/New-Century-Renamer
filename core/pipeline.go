@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -635,9 +636,13 @@ func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total 
 	var rep ApplyReport
 	var ops []RenameOp
 	journaling := journal != ""
-	for i := range plan {
+	// 目录改名必须从深到浅:先把 a/b/c 改成 a/b/z,再把 a/b 改成 a/y,
+	// 否则第二条用的是已经失效的旧路径。文件之间没有这种依赖,但按同一
+	// 规则排一次不会改变它们的语义(同一目录下的相对顺序保持稳定)。
+	order := planOrder(plan)
+	for k, i := range order {
 		if progress != nil {
-			progress(i, len(plan))
+			progress(k, len(plan))
 		}
 		op := &plan[i]
 		// 目录写成绝对路径:撤销时从哪个工作目录启动都还原到同一个地方。
@@ -722,6 +727,35 @@ func ApplyPlanReport(plan []RenameOp, journal string, progress func(done, total 
 	// readTopJournal 会发现它是主日志的子集,直接忽略并清理。
 	_ = os.Remove(journalPartialPath(journal))
 	return rep, nil
+}
+
+// planOrder returns the indexes of plan in the order they must be applied:
+// deeper paths first, so renaming a parent never invalidates a child's path
+// that is still to be renamed.
+//
+// 稳定排序:同一深度的项保持调用方给的顺序。批量更名的结果要可复现,
+// 而"同一深度的两个文件谁先谁后"没有语义差别——那就别让排序把它打乱。
+func planOrder(plan []RenameOp) []int {
+	idx := make([]int, len(plan))
+	for i := range idx {
+		idx[i] = i
+	}
+	depth := func(i int) int {
+		return strings.Count(filepath.Clean(filepath.Join(plan[i].Dir, plan[i].OldName)), string(filepath.Separator))
+	}
+	sort.SliceStable(idx, func(x, y int) bool {
+		return depth(idx[x]) > depth(idx[y])
+	})
+	return idx
+}
+
+// IsDirPath reports whether p is a directory on disk. Used to keep a folder
+// rename from being mixed into a batch of file renames: a folder and its
+// files share a path prefix, and renaming the folder mid-batch breaks every
+// file path computed after it.
+func IsDirPath(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
 
 // samePathAsSource reports whether dir/newName is the very file at

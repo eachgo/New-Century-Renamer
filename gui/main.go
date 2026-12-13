@@ -217,6 +217,16 @@ type app struct {
 	flowOpen   bool
 	flowName   string
 	flowScroll ui.ScrollState
+	// undoOpen / undoBatches 是"撤销历史"弹窗与它打开那一刻的批次快照。
+	// 快照不跟着日志变:边看边变会让"退到第 3 批"变成"退到第 4 批"。
+	undoOpen    bool
+	undoBatches []core.JournalBatchSummary
+	undoScroll  ui.ScrollState
+	// confirmUndoSteps / pendingUndoSteps 是"连续回退 N 批"的确认态。
+	// 与 confirmUndo 分开:一个是"退一批",一个是"退到某批",确认框上
+	// 写的话不一样,混用一个布尔量会让按钮写着 A 做的事是 B。
+	confirmUndoSteps bool
+	pendingUndoSteps int
 	// confirmFlow / pendingFlow 是"套用会替换现有步骤"的二次确认。
 	pendingFlow flow
 	confirmFlow bool
@@ -439,6 +449,7 @@ func (a *app) view(c *ui.Context) {
 	a.importDialog(c)
 	a.helpDialog(c)
 	a.flowDialog(c)
+	a.undoHistoryDialog(c)
 	// 焦点要等这一帧构建完才有值:列表在构建时才把行标成可聚焦,
 	// 所以记在帧尾,给下一帧的 handleShortcuts 用。
 	a.fileFocus = a.table.FocusWithin(c)
