@@ -111,20 +111,43 @@ func (a *app) statusBar(c *ui.Context) {
 				a.dropConfirm()
 				a.startUndo()
 			}
+		} else if a.confirmUndoSteps {
+			// "连退 N 批"的确认:和单批确认同一套语言,只是说清退几批。
+			if a.confirmStale() {
+				a.dropUndoStepsConfirm()
+			} else {
+				label := fmt.Sprintf("确认连退 %d 批?", a.pendingUndoSteps)
+				confirm := ui.ButtonBase(c).Radius(6).Padding(8, 12).Background(t.Danger).TextColor(ui.RGB(255, 255, 255))
+				if confirm.Hovered() {
+					confirm = confirm.Background(t.Danger.Alpha(0.85))
+				}
+				confirm.Children(func() { ui.Text(c, label).SingleLine() })
+				if confirm.Clicked() {
+					steps := a.pendingUndoSteps
+					a.dropUndoStepsConfirm()
+					a.startUndoSteps(steps)
+				}
+				if softButton(c, "取消", true).Radius(6).Clicked() {
+					a.dropUndoStepsConfirm()
+				}
+			}
 		} else {
 			undoLabel := "撤销上次"
 			if canUndo {
 				undoLabel = fmt.Sprintf("撤销上次（%d 个）", len(sum.Names))
-				if sum.Batches > 1 {
-					// 只有一批时"共 1 批可撤"是噪音;两批以上才值得说,
-					// 因为它解释了"再按一次会退到更早那一批"。
-					undoLabel = fmt.Sprintf("撤销上次（%d 个，共 %d 批）", len(sum.Names), sum.Batches)
-				}
 			}
 			undoBtn := outlinedButton(c, undoLabel, !a.busy && canUndo).Tooltip(a.undoTip(sum))
 			if undoBtn.Clicked() {
 				// 回滚会动磁盘,和"清空列表"一样属于"再点一下才真做"
 				a.armConfirm("undo")
+			}
+			// 多批时才给历史入口:只有一批时点开看到的是一行和按钮上
+			// 一样的东西,那个入口只是噪音。
+			if canUndo && sum.Batches > 1 {
+				if softButton(c, fmt.Sprintf("历史（%d 批）", sum.Batches), !a.busy).Radius(6).
+					Tooltip("查看最近可撤销的批次，可一次退到其中任意一批").Clicked() {
+					a.openUndoHistory()
+				}
 			}
 		}
 		// 计划过期时"执行更名"必须点不了:含 AI 的步骤改动不触发实时预览,

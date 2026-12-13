@@ -625,3 +625,89 @@ func TestVisionSendsPNGFromRealBinary(t *testing.T) {
 		t.Fatalf("生产二进制没有发出 image_url:PNG 解码器可能没编进去\n%s%s", r.stdout, r.stderr)
 	}
 }
+
+// ---- -dirs:改名目录本身 ----
+
+// -dirs 改的是"这个目录里的子目录",不碰传进去的那个目录本身。
+func TestDirsRenamesSubdirectoriesOnly(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "Albums")
+	for _, n := range []string{"Photo-Album", "2024-Trip"} {
+		if err := os.MkdirAll(filepath.Join(root, n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 目录里的文件必须原样留在改名后的目录里。
+	if err := os.WriteFile(filepath.Join(root, "Photo-Album", "a.jpg"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, dir, "-dirs", "-apply", "-journal", filepath.Join(dir, "j.json"),
+		"-r", "case=lower", root)
+	if r.code != 0 {
+		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	// 根目录本身不能改。
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("传进去的根目录不该被改名: %v", err)
+	}
+	for _, n := range []string{"photo-album", "2024-trip"} {
+		if _, err := os.Stat(filepath.Join(root, n)); err != nil {
+			t.Fatalf("子目录应已改名: %s: %v", n, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "photo-album", "a.jpg")); err != nil {
+		t.Fatalf("目录里的文件应跟着目录走: %v", err)
+	}
+}
+
+// -dirs 与 -recursive 互斥:一个要改名目录本身,一个要展开里面的文件。
+func TestDirsAndRecursiveAreMutuallyExclusive(t *testing.T) {
+	dir := t.TempDir()
+	r := run(t, dir, "-dirs", "-recursive", "-r", "case=lower", dir)
+	if r.code == 0 {
+		t.Fatal("两个开关同时给应当报错")
+	}
+	if !strings.Contains(r.stderr, "互斥") {
+		t.Fatalf("错误信息应说清互斥: %s", r.stderr)
+	}
+}
+
+// -dirs 不接受文件参数:那会让用户以为自己在改名文件。
+func TestDirsRejectsFiles(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "a.txt", "x")
+	r := run(t, dir, "-dirs", "-r", "case=lower", "a.txt")
+	if r.code == 0 {
+		t.Fatal("传文件给 -dirs 应当报错")
+	}
+	if !strings.Contains(r.stderr, "只接受目录") {
+		t.Fatalf("错误信息应说清只接受目录: %s", r.stderr)
+	}
+}
+
+// 嵌套目录分两趟也能改对:-dirs 只取"传进去那个目录的子目录",
+// 所以想改两层就传两次父目录。深度排序本身在 core 里
+// (TestApplyPlanRenamesNestedDirsDeepestFirst),这里验证 CLI 这条路
+// 不会因为父目录已改名而对子目录的旧路径动手。
+func TestDirsRenamesNestedOverTwoPasses(t *testing.T) {
+	dir := t.TempDir()
+	outer := filepath.Join(dir, "Outer")
+	if err := os.MkdirAll(filepath.Join(outer, "Inner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "j.json")
+	// 第一趟:Outer 的子目录 = Inner。
+	if r := run(t, dir, "-dirs", "-apply", "-journal", journal, "-r", "case=lower", outer); r.code != 0 {
+		t.Fatalf("改 Inner 失败：%s%s", r.stdout, r.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(outer, "inner")); err != nil {
+		t.Fatalf("Inner 应已改成 inner: %v", err)
+	}
+	// 第二趟:dir 的子目录 = Outer。
+	if r := run(t, dir, "-dirs", "-apply", "-journal", journal, "-r", "case=lower", dir); r.code != 0 {
+		t.Fatalf("改 Outer 失败：%s%s", r.stdout, r.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "outer", "inner")); err != nil {
+		t.Fatalf("应得到 outer/inner: %v", err)
+	}
+}

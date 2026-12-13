@@ -249,16 +249,26 @@ func (a *app) filesView(c *ui.Context) {
 						a.pendingSort = true
 					}
 				})
-				addBtn := tonalButton(c, "添加文件…", true).Tooltip(shortcutTip("Ctrl+O"))
+				// 目录模式里"添加文件…"必须点不动:点下去只会得到一句
+				// "不能混排"的错误,而灰掉的按钮本身就在说这件事。
+				addBtn := tonalButton(c, "添加文件…", !a.dirMode()).Tooltip(shortcutTip("Ctrl+O"))
 				if addBtn.Clicked() {
 					a.startAddFilesDialog()
 				}
 				// 空态里有「添加文件夹…」,一有文件就消失:想再加一个目录
 				// 只能清空重来,或者把文件夹拖进来。文件夹和文件是同一件
 				// 事(往清单里加东西),入口不该只在空屏上存在。
-				folderBtn := tonalButton(c, "添加文件夹…", true).Tooltip("把一个文件夹直接里面的文件加进来，按文件夹分组")
+				// 「添加文件夹」有两种意思,用一颗分裂按钮区分:主半是
+				// "把里面的文件加进来"(最常用),菜单里是"把子文件夹本身
+				// 当改名对象"。并排两颗按钮会让工具栏在窄右栏折成三行,
+				// 把文件列表挤到看不见——这一栏的宽度本来就是稀缺资源。
+				folderBtn := tonalButton(c, "添加文件夹…", !a.dirMode()).Tooltip("把一个文件夹直接里面的文件加进来，按文件夹分组")
 				if folderBtn.Clicked() {
 					a.startAddFolderDialog()
+				}
+				if softButton(c, "▾", !a.fileMode()).Radius(6).
+					Tooltip("另一个意思：把所选文件夹里的子文件夹本身加进来改名（不展开里面的文件）").Clicked() {
+					a.startAddDirsDialog()
 				}
 				// 按钮只说"清单",不说"CSV":用户不知道 CSV 里存了什么,
 				// 更不知道它为什么能救回被改乱的名字。解释放进 Tooltip,
@@ -754,6 +764,17 @@ func (a *app) filesView(c *ui.Context) {
 							// 在界面上看起来和正常文件一模一样。现在分三档:
 							// 真不符标红;声称是二进制格式却读不出魔数,给一条
 							// 中性提示(不红,因为可能是加密/自定义封装);其余不画。
+							// 目录本身是改名对象时,类型/嗅探/扩展名这些列都
+							// 没有意义:它不是文件。只画一颗"文件夹"标记,
+							// 让"这一行和上面那些不是同一种东西"一眼可见——
+							// 混排时最危险的不是改错,而是根本没看出它是目录。
+							if f.isDir {
+								ui.Text(c, "文件夹").FontSize(12).Padding(1, 8).Radius(6).
+									Background(dt.panes(a.isDark()).chip).TextColor(t.TextMuted).SingleLine().
+									Tooltip("这一行是文件夹本身，改名不会动它里面的文件")
+								ui.Spacer(c)
+								return
+							}
 							extNoDot := strings.ToLower(strings.TrimPrefix(oExt, "."))
 							switch contentCheck(extNoDot, f.realType, f.size) {
 							case contentMismatch:

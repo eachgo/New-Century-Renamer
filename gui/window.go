@@ -209,7 +209,7 @@ func (a *app) commitAIPrompt() {
 
 // modalOpen reports whether any modal dialog is on screen.
 func (a *app) modalOpen() bool {
-	return a.settingsOpen || a.flowOpen || a.helpOpen || a.importOpen
+	return a.settingsOpen || a.flowOpen || a.helpOpen || a.importOpen || a.undoOpen
 }
 
 // update re-renders the window after a change made off the view pass.

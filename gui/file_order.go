@@ -28,6 +28,35 @@ type fileInfo struct {
 	// of a one-way trip: after sorting by size there is nothing else left to
 	// reconstruct the order the user built the batch in.
 	order int
+	// isDir marks a folder that is itself the rename target. Folders and
+	// files cannot share a batch: renaming a folder invalidates every path
+	// under it, so a mixed list would silently rename the wrong things (or
+	// fail halfway). The list refuses to mix them.
+	isDir bool
+}
+
+// statDirInfo 是目录版本的 statFile。目录没有"类型/内容嗅探",那些列
+// 留空;大小与修改时间照常读——用户排序时看的就是它们。
+func statDirInfo(p string) fileInfo {
+	fi := fileInfo{path: p, isDir: true, typ: "文件夹"}
+	if st, err := os.Stat(p); err == nil {
+		fi.size, fi.modTime = st.Size(), st.ModTime()
+	}
+	return fi
+}
+
+// listModeMismatch reports why adding entries of isDir would mix folder
+// renames with file renames, or "" when the list is (still) consistent.
+func listModeMismatch(existing []fileInfo, isDir bool) string {
+	for i := range existing {
+		if existing[i].isDir != isDir {
+			if isDir {
+				return "清单里已经有文件了。文件夹和文件不能在同一批里改名——目录改名会让里面每一条路径失效。先清空列表，或单独排一批文件夹。"
+			}
+			return "清单里已经有文件夹了。文件夹和文件不能在同一批里改名。先清空列表，或单独排一批文件。"
+		}
+	}
+	return ""
 }
 
 // filepathSplitName splits a bare file name into stem and ".ext".
