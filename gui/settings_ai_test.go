@@ -158,3 +158,74 @@ func TestSettingsSaveAppliesEveryField(t *testing.T) {
 		t.Errorf("等待秒数未生效: %d", a.settings.AI.Timeout)
 	}
 }
+
+// Vision 是新增字段：读写要持久化，ApplySettings 要把它推进 core，
+// 取消要能丢掉它（和同一张表里的其它字段一个意思）。
+func TestSettingsVisionPersistsAndApplies(t *testing.T) {
+	defer core.SetAIVision(false)
+	dir := t.TempDir()
+	oldPath := settingsFilePath
+	settingsFilePath = func() string { return dir + "/s.json" }
+	defer func() { settingsFilePath = oldPath }()
+
+	s := defaultSettings()
+	s.AI.Vision = true
+	if err := SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadSettings(); !got.AI.Vision {
+		t.Fatal("Vision 没有读回来")
+	}
+
+	a := &app{settings: LoadSettings()}
+	a.ApplySettings()
+	if !core.AIVision() {
+		t.Fatal("ApplySettings 应把 Vision 推进 core")
+	}
+
+	// 取消：草稿改了但没提交，a.settings 必须还是原来的。
+	a.settingsDraft = a.settings
+	a.settingsDraft.AI.Vision = false
+	a.closeSettings(false)
+	if !a.settings.AI.Vision {
+		t.Fatal("取消后 Vision 应保持原值")
+	}
+}
+
+// 导入对比里也要说出图片输入的变化，否则用户以为只换了接口地址。
+func TestSettingsDiffMentionsVision(t *testing.T) {
+	cur := defaultSettings()
+	next := defaultSettings()
+	next.AI.Vision = true
+	diff := settingsDiff(cur, next)
+	var found bool
+	for _, line := range diff {
+		if strings.Contains(line, "图片输入") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("导入对比应提到图片输入的变化,实际 %v", diff)
+	}
+}
+
+// 「重新生成」按钮只有在真的有缓存时才可点：没有缓存时它按下去什么也不会变，
+// 一颗永远无效的按钮比没有按钮更让人困惑。
+func TestRegenerateButtonFollowsCache(t *testing.T) {
+	a, _ := aiBudgetApp(t, "a.mp3")
+	core.ClearAICache()
+	t.Cleanup(core.ClearAICache)
+
+	tt := ui.NewTester(a.view, 1280, 800)
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("重新生成") {
+		t.Fatalf("有 AI 步骤时应出现「重新生成」,实测 %v", tt.Texts())
+	}
+
+	core.ClearAICache()
+	a.previewNetwork(false) // 预填一次，让缓存非空
+	if core.AICacheSize() == 0 {
+		t.Fatal("预览之后缓存应为非空")
+	}
+}

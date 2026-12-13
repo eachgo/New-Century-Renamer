@@ -302,16 +302,36 @@ func aiGenerateCtx(ctx context.Context, path, instruction string) (string, error
 	if !ok {
 		return "", fmt.Errorf("未设置 NCREAMER_AI_KEY")
 	}
+	// 缓存按“文件当时的样子”索引:路径、大小、修改时间、指令、接口、
+	// 模型、系统提示词、是否带图。任何一个变了就是另一个问题,不能
+	// 拿旧答案充数。
+	key2 := aiCacheKey(path, instruction, base, model, aiSystemPrompt(), aiVisionEnabled())
+	if v, ok := aiCacheGet(key2); ok {
+		return v, nil
+	}
 	snippet := contentSnippet(path)
 	user := fmt.Sprintf("文件名：%s\n文件类型：%s\n%s\n文件内容片段：\n%s",
 		filepath.Base(path), strings.TrimPrefix(filepath.Ext(path), "."), instruction, snippet)
+	msgs := []map[string]any{
+		{"role": "system", "content": aiSystemPrompt()},
+	}
+	if dataURL, ok := aiVisionDataURL(path); ok {
+		// OpenAI 多模态格式:user 的 content 变成一段文本 + 一张图。
+		// 服务端不支持时它自己会报 400,这里不做能力探测。
+		msgs = append(msgs, map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "text", "text": user},
+				{"type": "image_url", "image_url": map[string]string{"url": dataURL}},
+			},
+		})
+	} else {
+		msgs = append(msgs, map[string]any{"role": "user", "content": user})
+	}
 	body, _ := json.Marshal(map[string]any{
 		"model":       model,
 		"temperature": 0,
-		"messages": []map[string]string{
-			{"role": "system", "content": aiSystemPrompt()},
-			{"role": "user", "content": user},
-		},
+		"messages":    msgs,
 	})
 	url := strings.TrimRight(base, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
@@ -358,6 +378,9 @@ func aiGenerateCtx(ctx context.Context, path, instruction string) (string, error
 		// (e.g. "<AI:…><.EXT>" -> ".md"), renaming the file to a bare ".md".
 		return "", fmt.Errorf("AI 返回空内容")
 	}
+	// 只缓存成功结果。错误和取消都不缓存:服务器抖一下之后同一个文件
+	// 应该能重试,不能因为一次 502 就永久坏着。
+	aiCachePut(key2, s)
 	return s, nil
 }
 

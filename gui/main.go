@@ -273,6 +273,10 @@ type app struct {
 	aiCalls    int
 	aiCallsKey string
 	aiCallsOK  bool
+	// aiCallsCached 是其中“已经缓存、不会再发请求”的那部分。两者
+	// 分开存:缓存命中的个数不改变“这次会问模型几个问题”,但它是
+	// “为什么第二次预览这么快”的唯一解释。
+	aiCallsCached int
 }
 
 // dragOverProbe 让测试造出"文件正被拖在窗口上方"这一帧。Tester 没有只发
@@ -604,10 +608,18 @@ func (a *app) statusBar(c *ui.Context) {
 		// 只在真的有 AI 步骤且要动磁盘时才占位:没配 AI 的批量里凭空
 		// 出现"0 次请求"只会让人以为哪里坏了。
 		if applyEnabled {
-			if n := a.aiCallCount(); n > 0 {
-				ui.Text(c, fmt.Sprintf("将调用 AI %d 次", n)).FontSize(12).
-					TextColor(t.TextMuted).SingleLine().
-					Tooltip(fmt.Sprintf("这次执行会向 AI 接口发 %d 次请求（%d 路并发）。\n本地模型可能要等一会儿，云端按次计费。", n, core.AIConcurrency()))
+			if n, cached := a.aiCallBreakdown(); n > 0 {
+				label := fmt.Sprintf("将调用 AI %d 次", n)
+				tip := fmt.Sprintf("这次执行会向 AI 接口发 %d 次请求（%d 路并发）。\n本地模型可能要等一会儿，云端按次计费。", n, core.AIConcurrency())
+				if cached > 0 {
+					// 命中缓存不是“不问了”:它还是一次模型调用,只是答案
+					// 已经在内存里。写清“已缓存”而不是直接把数字减小,
+					// 否则用户会以为计划少算了几个文件。
+					label = fmt.Sprintf("将调用 AI %d 次（已缓存 %d 次）", n, cached)
+					tip += fmt.Sprintf("\n其中 %d 次答案已在本次会话的缓存里，不会再发请求。", cached)
+				}
+				ui.Text(c, label).FontSize(12).
+					TextColor(t.TextMuted).SingleLine().Tooltip(tip)
 			}
 		}
 		// 过期时把"下一步该做什么"写在按钮左边。按钮自己是灰的,而灰按钮
@@ -2360,6 +2372,17 @@ func (a *app) filesView(c *ui.Context) {
 					// 没进 busy 态,mac 上调度偏慢时测试就会偶发看到"点完还是空闲"。
 					a.previewAsync()
 				}
+				// 「重新生成」:清掉本次会话的 AI 缓存再跑一遍。
+				//
+				// 没有这颗按钮时,改完提示词/换了模型却发现界面给出的是上一次的
+				// 答案,用户唯一的办法是重启程序——而缓存本来就是为了让他
+				// 不必重复等,不是为了不让他重试。
+				if softButton(c, "重新生成", !a.busy && core.AICacheSize() > 0).Radius(6).
+					Tooltip(fmt.Sprintf("清掉本次会话缓存的 %d 个 AI 结果，重新问一遍模型", core.AICacheSize())).Clicked() {
+					core.ClearAICache()
+					a.aiCallsOK = false
+					a.previewAsync()
+				}
 			})
 		}
 		// 刚清空列表的撤回条:清空之后清单是空的,所以这条必须画在空态
@@ -3979,22 +4002,30 @@ func (a *app) stepForSpec(n int) (int, bool) {
 // aiCallCount 是这次执行会发出的 AI 请求数。规则解析失败时返回 0:
 // 那种情况下执行按钮本来就是灰的,不必再报一个数字。
 func (a *app) aiCallCount() int {
+	n, _ := a.aiCallBreakdown()
+	return n
+}
+
+// aiCallBreakdown 返回 (总请求数, 已缓存数)。第二次预览一个没改过的
+// 批量时,后者就是全部——界面能据此说“0 次新请求”,而不是让用户
+// 看着一个永远不动的“将调用 AI 12 次”去猜它到底会不会联网。
+func (a *app) aiCallBreakdown() (total, cached int) {
 	key := fmt.Sprintf("%d|%s|%s", a.filesGen, a.filesSignature(), a.specKey())
 	if a.aiCallsOK && a.aiCallsKey == key {
-		return a.aiCalls
+		return a.aiCalls, a.aiCallsCached
 	}
 	rules, err := core.ParseRules(a.stepSpecs())
-	n := 0
 	if err == nil {
 		paths := make([]string, len(a.files))
 		for i, f := range a.files {
 			paths[i] = f.path
 		}
-		n = core.AICallCount(rules, paths)
+		total = core.AICallCount(rules, paths)
+		cached = total - core.AICallCountUncached(rules, paths)
 	}
 	// 只缓存"当前计划"的结果:计划或步骤一变,key 就不一样了。
-	a.aiCalls, a.aiCallsKey, a.aiCallsOK = n, key, true
-	return n
+	a.aiCalls, a.aiCallsCached, a.aiCallsKey, a.aiCallsOK = total, cached, key, true
+	return total, cached
 }
 
 // journalKey 是日志文件的身份 (路径, 大小, mtime)。原子写(rename)会换
