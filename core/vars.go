@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -55,6 +56,10 @@ func randToken(n, mode int) string {
 	return string(b)
 }
 
+// templateVarRe 是模板变量的形状。<VAR> 是整条替换的单位,所以这条
+// 正则提到包级只编译一次;以前每个文件、每条模板规则都重编一遍。
+var templateVarRe = regexp.MustCompile(`<([^<>]+)>`)
+
 // ExpandVars resolves <VAR> placeholders in a template, xTools-style.
 // Built-ins first, then <META:...>, then <AI:...>, then <Pinyin:...>.
 func ExpandVars(tpl string, ctx *Ctx, dir, name string) string {
@@ -85,7 +90,7 @@ func expandVarsDetailed(tpl string, ctx *Ctx, dir, name string) (string, []strin
 		}
 		return ""
 	}
-	var re = regexp.MustCompile(`<([^<>]+)>`)
+	var re = templateVarRe
 	out := re.ReplaceAllStringFunc(tpl, func(m string) string {
 		key := m[1 : len(m)-1]
 		stem, ext := splitExt(name)
@@ -98,7 +103,7 @@ func expandVarsDetailed(tpl string, ctx *Ctx, dir, name string) (string, []strin
 			return ext
 		case key == "DIR" || key == "PARENT":
 			return filepath.Base(dir)
-		case key == "SELF" || key == "NAME":
+		case key == "SELF":
 			return stem
 		case key == "SIZE":
 			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
@@ -119,12 +124,19 @@ func expandVarsDetailed(tpl string, ctx *Ctx, dir, name string) (string, []strin
 		case key == "SEQ":
 			return fmt.Sprintf("%d", ctx.Seq)
 		case key == "CRC32":
-			p := filepath.Join(dir, name)
-			b, err := os.ReadFile(p)
+			// 流式计算:以前 os.ReadFile 把整个文件读进内存,一个 4 GB 的
+			// 视频就能把内存吃光。CRC32 本来就是流水线算法,没必要先落一份
+			// 完整副本。
+			f, err := os.Open(filepath.Join(dir, name))
 			if err != nil {
 				return markUnresolved(key)
 			}
-			return fmt.Sprintf("%08X", crc32.ChecksumIEEE(b))
+			defer f.Close()
+			h := crc32.NewIEEE()
+			if _, err := io.Copy(h, f); err != nil {
+				return markUnresolved(key)
+			}
+			return fmt.Sprintf("%08X", h.Sum32())
 		case strings.HasPrefix(key, "META:"):
 			k := strings.TrimPrefix(key, "META:")
 			if ctx.Meta != nil {
