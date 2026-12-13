@@ -27,6 +27,11 @@ import (
 var uiFiles = []string{
 	"main.go", "settings_ui.go", "help_ui.go", "rules_editor.go",
 	"panes.go", "settings.go", "material.go", "fileinfo.go", "icons.go",
+	// main.go 拆分出来的界面文件。新增界面文件时要一起加进来,否则
+	// "取值都收敛到阶梯上了"又会变成错觉。
+	"view_catalog.go", "view_steps.go", "view_files.go", "view_statusbar.go",
+	"file_order.go", "io_dialogs.go", "preview_exec.go", "apply_undo.go",
+	"window.go",
 }
 
 // tokenHits 扫 uiFiles 里所有调用了 name 之一的位置,返回 值 → 出现次数。

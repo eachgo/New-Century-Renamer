@@ -181,6 +181,12 @@ func (a *app) settingsDialog(c *ui.Context) {
 											prose(c, "新建「AI 按内容命名」步骤时用它；只写要求，不必重复\"只输出文件名\"这类约束（程序会自动带上）。")
 										})
 									})
+									row("图片输入", func() {
+										ui.Column(c).Gap(4).Fill().Children(func() {
+											ui.Checkbox(c, &a.settingsDraft.AI.Vision, "把图片本身发给模型（视觉）")
+											prose(c, "仅在使用支持视觉的模型时开启：纯文本模型收到图片会返回 400。图片会等比缩到长边 1024 像素，解不开的图自动退回纯文字。")
+										})
+									})
 								})
 							})
 							ui.Column(c).Grow(1).FillHeight().Gap(12).Children(func() {
@@ -300,6 +306,12 @@ func (a *app) settingsDialog(c *ui.Context) {
 										Placeholder("留空用内置默认：根据文件内容起一个简短的名字").
 										Label("默认提示词")
 									prose(c, "新建「AI 按内容命名」步骤时用它；只写要求，不必重复\"只输出文件名\"这类约束（程序会自动带上）。")
+								})
+							})
+							row("图片输入", func() {
+								ui.Column(c).Gap(4).Fill().Children(func() {
+									ui.Checkbox(c, &a.settingsDraft.AI.Vision, "把图片本身发给模型（视觉）")
+									prose(c, "仅在使用支持视觉的模型时开启：纯文本模型收到图片会返回 400。图片会等比缩到长边 1024 像素，解不开的图自动退回纯文字。")
 								})
 							})
 						})
@@ -618,7 +630,17 @@ func settingsDiff(cur, next Settings) []string {
 	if cur.AI.Prompt != next.AI.Prompt {
 		add("默认提示词：%s", summarizeText(next.AI.Prompt))
 	}
+	if cur.AI.Vision != next.AI.Vision {
+		add("图片输入：%s → %s", onOff(cur.AI.Vision), onOff(next.AI.Vision))
+	}
 	return out
+}
+
+func onOff(b bool) string {
+	if b {
+		return "开启"
+	}
+	return "关闭"
 }
 
 func orDefault(s, fallback string) string {

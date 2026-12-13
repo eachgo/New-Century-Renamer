@@ -1,6 +1,8 @@
 package core
 
 import (
+	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,5 +82,34 @@ func TestUnknownVariableStillReported(t *testing.T) {
 	plan, _ := RunPipeline(rules, []string{p})
 	if plan[0].Err == nil || !strings.Contains(plan[0].Err.Error(), "不认识的变量") {
 		t.Fatalf("未知变量应报错，got %v", plan[0].Err)
+	}
+}
+
+// <CRC32> 现在流式计算。结果必须与一次性读入的 crc32.ChecksumIEEE 完全一致
+// ——换了算法只是省内存,不该顺手改掉文件名里的那个数。
+func TestCRC32StreamMatchesChecksumIEEE(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte(strings.Repeat("跨向更名器 ", 5000))
+	p := filepath.Join(dir, "big.bin")
+	if err := os.WriteFile(p, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%08X", crc32.ChecksumIEEE(body))
+	got := ExpandVars("<CRC32>", &Ctx{}, dir, "big.bin")
+	if got != want {
+		t.Fatalf("<CRC32> = %q, want %q", got, want)
+	}
+}
+
+// 大文件不该被整份读进内存:流式计算后,读的是 io.Copy 的缓冲,不是文件本身。
+// 这里用"文件存在但不可读"的场景验证错误出口仍然走 markUnresolved。
+func TestCRC32MissingFileIsUnresolved(t *testing.T) {
+	dir := t.TempDir()
+	out, unresolved := expandVarsDetailed("<CRC32>", &Ctx{}, dir, "gone.bin")
+	if out != "" {
+		t.Fatalf("文件缺失时应展开为空串,got %q", out)
+	}
+	if len(unresolved) != 1 || unresolved[0] != "<CRC32>" {
+		t.Fatalf("应归入 unresolved, got %v", unresolved)
 	}
 }

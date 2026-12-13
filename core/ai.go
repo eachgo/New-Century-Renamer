@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,7 +75,25 @@ func aiConfig() (base, key, model string, ok bool) {
 	if model == "" {
 		model = DefaultAIModel
 	}
-	return base, key, model, key != ""
+	// 本地回环地址不需要 Key:Ollama / llama.cpp / vLLM 这类推理服务
+	// 默认就不校验鉴权,要求用户随便编一个 key 才能用,只会把人挡在
+	// 门外。远程地址仍然必须有 key。
+	return base, key, model, key != "" || isLocalAIBase(base)
+}
+
+// isLocalAIBase reports whether base points at this machine. Only the
+// loopback names are accepted: "local" for the user means "my own model",
+// and a LAN address may well sit behind an authenticating proxy.
+func isLocalAIBase(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // aiTimeout is how long to wait for one model reply. Local 7B~9B models can
@@ -283,16 +302,36 @@ func aiGenerateCtx(ctx context.Context, path, instruction string) (string, error
 	if !ok {
 		return "", fmt.Errorf("未设置 NCREAMER_AI_KEY")
 	}
+	// 缓存按“文件当时的样子”索引:路径、大小、修改时间、指令、接口、
+	// 模型、系统提示词、是否带图。任何一个变了就是另一个问题,不能
+	// 拿旧答案充数。
+	key2 := aiCacheKey(path, instruction, base, model, aiSystemPrompt(), aiVisionEnabled())
+	if v, ok := aiCacheGet(key2); ok {
+		return v, nil
+	}
 	snippet := contentSnippet(path)
 	user := fmt.Sprintf("文件名：%s\n文件类型：%s\n%s\n文件内容片段：\n%s",
 		filepath.Base(path), strings.TrimPrefix(filepath.Ext(path), "."), instruction, snippet)
+	msgs := []map[string]any{
+		{"role": "system", "content": aiSystemPrompt()},
+	}
+	if dataURL, ok := aiVisionDataURL(path); ok {
+		// OpenAI 多模态格式:user 的 content 变成一段文本 + 一张图。
+		// 服务端不支持时它自己会报 400,这里不做能力探测。
+		msgs = append(msgs, map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "text", "text": user},
+				{"type": "image_url", "image_url": map[string]string{"url": dataURL}},
+			},
+		})
+	} else {
+		msgs = append(msgs, map[string]any{"role": "user", "content": user})
+	}
 	body, _ := json.Marshal(map[string]any{
 		"model":       model,
 		"temperature": 0,
-		"messages": []map[string]string{
-			{"role": "system", "content": aiSystemPrompt()},
-			{"role": "user", "content": user},
-		},
+		"messages":    msgs,
 	})
 	url := strings.TrimRight(base, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
@@ -300,7 +339,11 @@ func aiGenerateCtx(ctx context.Context, path, instruction string) (string, error
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	// 空 key 不发 Authorization:部分本地推理服务看到 "Bearer " 会直接
+	// 401,而它们本来就不需要鉴权。
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	client := aiHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -325,6 +368,7 @@ func aiGenerateCtx(ctx context.Context, path, instruction string) (string, error
 		return "", fmt.Errorf("AI 返回空")
 	}
 	s := strings.TrimSpace(out.Choices[0].Message.Content)
+	s = stripAIThinking(s)
 	s = strings.ReplaceAll(s, "\n", "")
 	s = strings.ReplaceAll(s, "\"", "")
 	s = sanitizeFragment(s)
@@ -334,7 +378,28 @@ func aiGenerateCtx(ctx context.Context, path, instruction string) (string, error
 		// (e.g. "<AI:…><.EXT>" -> ".md"), renaming the file to a bare ".md".
 		return "", fmt.Errorf("AI 返回空内容")
 	}
+	// 只缓存成功结果。错误和取消都不缓存:服务器抖一下之后同一个文件
+	// 应该能重试,不能因为一次 502 就永久坏着。
+	aiCachePut(key2, s)
 	return s, nil
+}
+
+// aiThinkingRe matches a reasoning block emitted by thinking models
+// (DeepSeek-R1, QwQ and friends): `<think>…</think>` before the actual answer.
+// Left in place it becomes part of the filename — the model's deliberation,
+// spaces and all, sanitized into a fragment.
+var aiThinkingRe = regexp.MustCompile(`(?is)<think\b[^>]*>.*?</think\s*>`)
+
+// aiThinkingOpenRe matches a `<think>` whose closing tag never arrived (the
+// reply was cut off by max_tokens or a dropped stream). Everything after it
+// is deliberation, not an answer.
+var aiThinkingOpenRe = regexp.MustCompile(`(?is)<think\b[^>]*>.*$`)
+
+// stripAIThinking removes the model's reasoning block, keeping only the answer.
+func stripAIThinking(s string) string {
+	s = aiThinkingRe.ReplaceAllString(s, "")
+	s = aiThinkingOpenRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
 }
 
 // contentSnippet reads a text-ish prefix of the file for the model.

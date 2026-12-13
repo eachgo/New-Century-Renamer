@@ -26,6 +26,9 @@ type Settings struct {
 		// Prompt 是用户保存的默认提示词,新建「AI 按内容命名」步骤时用它;
 		// 空表示用内置默认。
 		Prompt string `json:"prompt,omitempty"`
+		// Vision 开启后会把图片本身一并发给模型(OpenAI 多模态格式)。
+		// 默认关闭:纯文本模型遇到 image_url 会回 400,而视觉模型更慢、更贵。
+		Vision bool `json:"vision,omitempty"`
 	} `json:"ai"`
 	Journal string `json:"journal,omitempty"`
 	Theme   struct {
@@ -225,6 +228,7 @@ func (a *app) ApplySettings() {
 	core.SetAITimeout(a.settings.AI.Timeout)
 	core.SetAIConcurrency(a.settings.AI.Concurrency)
 	core.SetDefaultAIPrompt(a.settings.AI.Prompt)
+	core.SetAIVision(a.settings.AI.Vision)
 }
 
 // ExportSettingsTo writes the settings as JSON to an arbitrary path.

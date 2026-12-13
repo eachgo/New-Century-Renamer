@@ -248,7 +248,8 @@ func TestPickModeOffKeepsSingleSelection(t *testing.T) {
 // (实测悬停两帧后 `Hovered()` 仍是 false),所以像素断言抓不到"又把
 // Hovered() 加回去"这个回退——而源码里加回去是一定看得见的。
 func TestCheckboxIgnoresHover(t *testing.T) {
-	src := mustRead(t, "main.go")
+	// 勾选框在步骤行里(拆分后是 view_steps.go)。
+	src := mustRead(t, "view_steps.go")
 	start := strings.Index(src, "picked := a.chosen.Has(s.opUID)")
 	if start < 0 {
 		t.Fatal("找不到勾选框那段代码")

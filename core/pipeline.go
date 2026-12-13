@@ -166,6 +166,21 @@ func prefetchAI(rules []Rule, files []string) (cache map[string]string, aiErrs m
 // instruction) is one request, and the estimate has to agree with the run or
 // the number in the dialog is worse than no number.
 func AICallCount(rules []Rule, files []string) int {
+	return aiCallCount(rules, files, false)
+}
+
+// AICallCountUncached is AICallCount minus the questions whose answers are
+// already memoized. The GUI shows “将调用 AI N 次（已缓存 M 次）”: the
+// second number is the one that explains why a re-preview of an unchanged
+// batch comes back instantly.
+func AICallCountUncached(rules []Rule, files []string) int {
+	return aiCallCount(rules, files, true)
+}
+
+func aiCallCount(rules []Rule, files []string, skipCached bool) int {
+	base, _, model, _ := aiConfig()
+	system := aiSystemPrompt()
+	vision := aiVisionEnabled()
 	seen := map[string]bool{}
 	n := 0
 	for _, f := range files {
@@ -181,6 +196,11 @@ func AICallCount(rules []Rule, files []string) int {
 				continue
 			}
 			seen[key] = true
+			if skipCached {
+				if _, ok := aiCacheGet(aiCacheKey(self, instr, base, model, system, vision)); ok {
+					continue
+				}
+			}
 			n++
 		}
 	}
@@ -245,6 +265,26 @@ func prefetchAIProgressCtx(runCtx context.Context, rules []Rule, files []string,
 		}
 		done++
 		progress(done, total)
+	}
+	// 缓存命中在同一个锁下直接回填:它不阻塞网络,没有理由排队等一个
+	// 信号量名额。命中不进 aiErrs,也不删 cache 的预约值。
+	base, _, model, _ := aiConfig()
+	system := aiSystemPrompt()
+	vision := aiVisionEnabled()
+	var pending []job
+	for _, j := range jobs {
+		if v, ok := aiCacheGet(aiCacheKey(j.file, j.instr, base, model, system, vision)); ok {
+			cache[j.key] = v
+			mu.Lock()
+			report()
+			mu.Unlock()
+			continue
+		}
+		pending = append(pending, j)
+	}
+	jobs = pending
+	if len(jobs) == 0 {
+		return cache, aiErrs
 	}
 	// Circuit breaker: once the server proves it's down (fatal error), stop
 	// starting new requests. Without this a batch of N files waits on N doomed

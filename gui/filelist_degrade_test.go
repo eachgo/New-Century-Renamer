@@ -38,7 +38,11 @@ func TestFileListNeverSqueezesTextVertical(t *testing.T) {
 	for _, splitL := range []float32{210, 220, 240, 260, 280, 300, 320, 340, 360, 370, 380, 390, 400, 410, 420, 430, 440, 460, 470} {
 		a := degradeApp(t)
 		a.splitL, a.splitM = splitL, 330
-		tt := ui.NewTester(a.view, 900, 480)
+		// 高度用 700 而不是 480:这条守的是"布局把文字压成 0 面积",
+		// 不是"一屏能看几行"。480 高的窗口里第二张卡片的元数据行本来
+		// 就在视口外(列表要滚),而 mygo 0.11 起"被视口裁掉的文本"报
+		// 0×0——和"布局压没了"是同一个读数,测试就分不清两件事了。
+		tt := ui.NewTester(a.view, 900, 700)
 		for i := 0; i < 4; i++ {
 			tt.Frame()
 		}
@@ -83,7 +87,9 @@ func TestFileListDegradeOrder(t *testing.T) {
 		t.Helper()
 		a := degradeApp(t)
 		a.splitL, a.splitM = splitL, 330
-		tt := ui.NewTester(a.view, 900, 480)
+		// 同 TestFileListNeverSqueezesTextVertical:高度要够放下两行卡片,
+		// 否则"被视口裁掉"与"降级没画"分不清。
+		tt := ui.NewTester(a.view, 900, 700)
 		for i := 0; i < 4; i++ {
 			tt.Frame()
 		}

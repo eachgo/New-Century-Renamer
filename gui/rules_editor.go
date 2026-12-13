@@ -557,7 +557,9 @@ var templateVars = []struct{ name, insert, desc string }{
 	{"<META:artist>", "<META:artist>", "歌手"},
 	{"<META:author>", "<META:author>", "作者"},
 	{"<META:album>", "<META:album>", "专辑"},
-	{"<META:date>", "<META:date>", "元数据里的日期"},
+	{"<META:date>", "<META:date>", "日期：音乐/书/文档取元数据，图片取 EXIF 拍摄日"},
+	{"<META:camera>", "<META:camera>", "相机型号（图片 EXIF，同 <META:model>）"},
+	{"<META:datetime>", "<META:datetime>", "拍摄时间 YYYY-MM-DD_HH-MM-SS（图片 EXIF）"},
 	// 插入的是可用的占位指示,不是省略号:用户要在这里写自己的话
 	{"<AI:…>", "<AI:按内容起名>", "让模型按内容起名"},
 }

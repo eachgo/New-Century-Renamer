@@ -1,0 +1,6 @@
+{
+  "rules": [
+    "nfo=<NFO:showtitle> - S<NFO:season>E<NFO:episode> - <NFO:title>",
+    "sanitize"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "rules": [
+    "template=<META:date>_<META:camera>_<SEQ><.EXT>",
+    "sanitize"
+  ]
+}

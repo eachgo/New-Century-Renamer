@@ -149,6 +149,7 @@ func TestRestoredStepsProduceAPreview(t *testing.T) {
 // 没人叫它，用户看到的仍然是"步骤又没了"。所以这里读源码确认 main()
 // 里注册了 OnBeforeQuit 并调用 persistSteps。
 func TestQuitHookPersistsSteps(t *testing.T) {
+	// main() 与窗口装配住在 window.go(拆分前是 main.go)。
 	src := string(mustRead(t, "main.go"))
 	if !strings.Contains(src, "mygo.App.OnBeforeQuit(") {
 		t.Fatal("没有注册 OnBeforeQuit:退出时不会保存步骤")
