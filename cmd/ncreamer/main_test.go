@@ -685,19 +685,27 @@ func TestDirsRejectsFiles(t *testing.T) {
 	}
 }
 
-// 嵌套目录:从深到浅改名,父目录改名不能让子目录的旧路径失效。
-func TestDirsRenamesNestedDeepestFirst(t *testing.T) {
+// 嵌套目录分两趟也能改对:-dirs 只取"传进去那个目录的子目录",
+// 所以想改两层就传两次父目录。深度排序本身在 core 里
+// (TestApplyPlanRenamesNestedDirsDeepestFirst),这里验证 CLI 这条路
+// 不会因为父目录已改名而对子目录的旧路径动手。
+func TestDirsRenamesNestedOverTwoPasses(t *testing.T) {
 	dir := t.TempDir()
-	// root/Outer/Inner
 	outer := filepath.Join(dir, "Outer")
 	if err := os.MkdirAll(filepath.Join(outer, "Inner"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// 对 Outer 跑 -dirs 只会改 Inner;要同时改 Outer 得传 dir。
-	r := run(t, dir, "-dirs", "-apply", "-journal", filepath.Join(dir, "j.json"),
-		"-r", "case=lower", dir)
-	if r.code != 0 {
-		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	journal := filepath.Join(dir, "j.json")
+	// 第一趟:Outer 的子目录 = Inner。
+	if r := run(t, dir, "-dirs", "-apply", "-journal", journal, "-r", "case=lower", outer); r.code != 0 {
+		t.Fatalf("改 Inner 失败：%s%s", r.stdout, r.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(outer, "inner")); err != nil {
+		t.Fatalf("Inner 应已改成 inner: %v", err)
+	}
+	// 第二趟:dir 的子目录 = Outer。
+	if r := run(t, dir, "-dirs", "-apply", "-journal", journal, "-r", "case=lower", dir); r.code != 0 {
+		t.Fatalf("改 Outer 失败：%s%s", r.stdout, r.stderr)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "outer", "inner")); err != nil {
 		t.Fatalf("应得到 outer/inner: %v", err)
