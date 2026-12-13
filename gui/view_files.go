@@ -179,15 +179,25 @@ func (a *app) filesView(c *ui.Context) {
 	// 就把结果词换成 Tooltip,只留状态点(实测 194 DIP 时"将更名"被
 	// 挤到视口外,只剩 9.9 DIP 宽的一截)。
 	showResultText := innerW >= 200
-	// 再窄下去连「名字 + . + 扩展名」都排不下:文件名胶囊的 MinWidth(70)
-	// 加上扩展名就超了可用宽度,扩展名会被压成 9px 宽的一列(实测 114
-	// DIP 时「flac」竖排)。那时只留文件名,扩展名收进 Tooltip。
-	showExt := innerW >= 124
 	// 只剩状态点时那一列不需要 64:还占 64 的话,极窄的右栏里名字组
-	// 只剩几个像素,连「…」都画不出来。收窄到状态点 + 间隔。
+	// 只剩几个像素,连「…」都画不出来。收窄到"一个形状标记的宽度"。
+	//
+	// 圆点只要 7 DIP,字形标记(→ ✕ ● ○ □ –)却要 10 以上:写死圆点
+	// 的宽度,窄栏下唯一的状态线索就被压没了。
 	resultW := resultColW
 	if !showResultText {
-		resultW = 14
+		// 窄栏里这一列只放一个字形标记。宽度按字形实际量出来的走,不写
+		// 常数:同一串「→」在 Windows 上是 12.08 DIP、Linux 的字体度量
+		// 更宽,macOS 又不同。写死 14 时箭头被压到 0.89 DIP(Linux 上
+		// 直接是 0)——窄栏下唯一的状态线索就这么没了。量最宽的那个
+		// 标记(✕ 与 □ 通常比 → 宽),再加 4 DIP 余量给 Gap。
+		resultW = 20
+		for _, m := range []string{"→", "✕", "●", "○", "□", "–"} {
+			w, _ := c.MeasureText(0, ui.Span{Text: m, Size: 12})
+			if w+4 > resultW {
+				resultW = w + 4
+			}
+		}
 	}
 	// 结果列在右缘,离名字有几百像素:扫"这个名字对不对"的时候,眼睛
 	// 不会往那儿走。宽到一定程度就在名字后面补一颗同色的点——它是结果
@@ -486,6 +496,15 @@ func (a *app) filesView(c *ui.Context) {
 			} else if nameAvail < 200 {
 				nameMinW = 70
 			}
+			// 扩展名胶囊只在"最小宽度真的排得下"时才画。
+			//
+			// 以前这条线是 innerW >= 124,按"名字行自己的宽度"量的,
+			// 没把结果列算进去:innerW=124 时名字组只剩 62 DIP,而
+			// 「名字(30) + 点(3) + 扩展名(41)」加间距要 82——行内最小
+			// 宽度超过可用宽度,溢出的部分正好把右缘的结果列压成 5 DIP,
+			// 窄栏下唯一的状态标记就这么没了。按 nameAvail 判,判据和
+			// 实际可用宽度同源。
+			showExt := nameAvail >= 84
 			// 元数据行的两档降级:先丢日期(信息量最小),再丢大小。
 			showDate, showSize := innerW >= 200, innerW >= 120
 			ui.List(c, &a.table, len(rows), func(ri int) {
@@ -650,7 +669,12 @@ func (a *app) filesView(c *ui.Context) {
 								// 一起换到下一行,否则窄窗下箭头孤零零挂在行尾,
 								// 读起来像"改成了空"。
 								ui.Row(c).Gap(4).Children(func() {
-									ui.Text(c, "→").TextColor(t.TextMuted)
+									// Shrink(0):箭头是这一组的分隔符,不是可以
+									// 让位的填充物。默认它和名字一样可收缩,于是
+									// 右栏窄到 innerW=124 时先塌的是它——实测宽
+									// 0.89 DIP(Linux 上 0.0),读起来像"改成了空"。
+									// 让名字(它有 TruncateMiddle)去让位。
+									ui.Text(c, "→").TextColor(t.TextMuted).Shrink(0)
 									// 预览:胶囊文件名 . 胶囊扩展名(新类型色,实)。
 									// 以前这里用饱和色底 + 白字,实测只有 3.1–3.6,
 									// 和上面那排类别胶囊是同一个毛病;改成同色相浅底深字,
@@ -667,7 +691,7 @@ func (a *app) filesView(c *ui.Context) {
 								// 出现新名字的位置留空——用户看到的是"这个名字
 								// 没有要改的地方",其实是一个名字都算不出来。
 								ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, "→").TextColor(t.TextMuted)
+									ui.Text(c, "→").TextColor(t.TextMuted).Shrink(0)
 									ui.Text(c, "等步骤修好").FontSize(14).Padding(2, 10).Radius(6).
 										Background(t.SurfaceHover).TextColor(t.TextMuted).SingleLine()
 								})
@@ -777,9 +801,19 @@ func (a *app) filesView(c *ui.Context) {
 					// 加上新名列一起消失,读起来就是"预览没了"——而真相是
 					// "预览暂时算不出来",两句话对用户的意义完全不同。
 					if i >= len(a.ops) && a.previewErr != "" {
-						ui.Row(c).Width(resultW).Shrink(0).Gap(4).AlignItems(ui.Center).Children(func() {
-							ui.Spacer(c)
-							dot := ui.Box(c).Size(7, 7).Radius(7 / 2).Background(neutralStroke(t))
+						// 窄栏时这一列只放一个字形标记:再放一个 Spacer 会把
+						// 唯一的标记挤掉(Spacer 与 Gap 各占一份收缩权重)。
+						// Spacer 是"把内容推到右边"用的,而这时列里只有一个
+						// 字符,没有东西可推。
+						resultRow := ui.Row(c).Width(resultW).Shrink(0).AlignItems(ui.Center)
+						if showResultText {
+							resultRow = resultRow.Gap(4)
+						}
+						resultRow.Children(func() {
+							if showResultText {
+								ui.Spacer(c)
+							}
+							dot := ui.Box(c).Size(7, 7).Radius(7 / 2).Background(neutralStroke(t)).Shrink(0)
 							dot.Tooltip("预览算不出来：" + a.previewErr)
 							if showResultText {
 								ui.Text(c, "算不出").FontSize(12).TextColor(t.TextMuted).SingleLine().
@@ -799,10 +833,16 @@ func (a *app) filesView(c *ui.Context) {
 						// 带上形状——实心圆=已更名、叉=失败、短横=跳过、
 						// 空心圆=不变、箭头=将更名。形状在灰度下也读得出,
 						// 颜色只是第二层线索。
-						ui.Row(c).Width(resultW).Shrink(0).Gap(4).AlignItems(ui.Center).Children(func() {
-							ui.Spacer(c)
+						resultRow := ui.Row(c).Width(resultW).Shrink(0).AlignItems(ui.Center)
+						if showResultText {
+							resultRow = resultRow.Gap(4)
+						}
+						resultRow.Children(func() {
 							if showResultText {
-								ui.Box(c).Size(7, 7).Radius(7 / 2).Background(col)
+								ui.Spacer(c)
+							}
+							if showResultText {
+								ui.Box(c).Size(7, 7).Radius(7 / 2).Background(col).Shrink(0)
 								txt := ui.Text(c, res).FontSize(12).TextColor(col).SingleLine()
 								if a.ops[i].Err != nil {
 									txt.Tooltip(a.ops[i].Err.Error())
@@ -810,7 +850,13 @@ func (a *app) filesView(c *ui.Context) {
 								return
 							}
 							mark, shapeTip := resultMark(a.rowOutcome(a.ops[i]))
-							glyph := ui.Text(c, mark).FontSize(12).TextColor(col).SingleLine()
+							// Shrink(0):这一列只放一个字形标记,它是"收掉
+							// 文字之后唯一的状态线索"。默认它可收缩,于是槽里
+							// 还要给 Gap 和前置 Spacer 让位,箭头被压到不足
+							// 1 DIP(Linux 的字体度量下直接是 0)——一个看不见
+							// 的状态标记比没有更糟。让名字去让位,它有
+							// TruncateMiddle。
+							glyph := ui.Text(c, mark).FontSize(12).TextColor(col).SingleLine().Shrink(0)
 							tip := shapeTip + "：" + res
 							if a.ops[i].Err != nil {
 								tip = shapeTip + "：" + res + "：" + a.ops[i].Err.Error()
