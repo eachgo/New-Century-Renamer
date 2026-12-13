@@ -43,6 +43,7 @@ func usage() {
 模板/替换可用变量:
   <NAME> <EXT> <.EXT> <DIR> <CRC32> <Pinyin:NAME> <SEQ>
   <META:title|author|album|...>   来自 EPUB/MP3/FLAC/OGG/MP4/MKV/PDF 的元数据
+  <META:date|datetime|camera|make|model|year|month|day>   图片 EXIF（拍摄日/机型等）
   <AI:指示>                       调用 OpenAI 兼容接口按指示生成名字片段
   NFO 规则专用: <NFO:title> <NFO:showtitle> <NFO:year> <NFO:season> <NFO:episode> <NFOName>
 

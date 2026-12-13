@@ -677,21 +677,10 @@ func zipListing(path string) string {
 // ---- 图片:只取 EXIF 里人看得懂的那几项 ----
 
 func exifSummary(path string) string {
-	f, err := openFile(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	head := make([]byte, 64<<10)
-	n, _ := io.ReadFull(f, head)
-	head = head[:n]
-
-	i := bytes.Index(head, []byte("Exif\x00\x00"))
-	if i < 0 {
+	consts := readEXIFFields(path)
+	if consts == nil {
 		return "（图片，无 EXIF）"
 	}
-	tiff := head[i+6:]
-	consts := exifFields(tiff)
 	if len(consts) == 0 {
 		return "（图片，EXIF 里没有可读字段）"
 	}
@@ -705,6 +694,26 @@ func exifSummary(path string) string {
 		return "（图片，EXIF 里没有拍摄信息）"
 	}
 	return "EXIF: " + strings.Join(parts, "; ")
+}
+
+// readEXIFFields 读出图片头部的 EXIF 字段。返回 nil 表示图片没有 EXIF 段
+// (不是“解析失败”);返回空 map 表示有 EXIF 但没读到可用的 ASCII 字段。
+// 两个调用者(喂给模型的摘要与 <META:…> 变量)共用这一份解析。
+func readEXIFFields(path string) map[string]string {
+	f, err := openFile(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	head := make([]byte, 64<<10)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+
+	i := bytes.Index(head, []byte("Exif\x00\x00"))
+	if i < 0 {
+		return nil
+	}
+	return exifFields(head[i+6:])
 }
 
 // exifFields 只解析 IFD0 与 ExifIFD 里的 ASCII 字符串字段,够定位机型和时间。

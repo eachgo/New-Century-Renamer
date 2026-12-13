@@ -35,6 +35,8 @@ func ExtractMeta(path string) map[string]string {
 		m = oggMeta(path)
 	case "mkv", "webm", "mka", "mks":
 		m = mkvMeta(path)
+	case "jpg", "jpeg", "tif", "tiff", "webp", "heic", "png":
+		m = exifMeta(path)
 	}
 	for k, v := range m {
 		if v != "" {
@@ -45,6 +47,69 @@ func ExtractMeta(path string) map[string]string {
 		return nil
 	}
 	return meta
+}
+
+// ---- 图片: EXIF -> <META:…> ----
+
+// exifMeta 把 EXIF 的机型与拍摄时间映射成小写标准键，让模板能写
+// `<META:date>_<META:camera>` 而不必记住 EXIF 的原字段名。
+//
+// date 取拍摄时间（DateTimeOriginal）优先于文件写入时间（DateTime）：
+// 导出/编辑过的照片，DateTime 常常是导出那一刻，与照片本身无关。
+// datetime 特意不带冒号：Windows 文件名不允许 `:`，模板里一旦用了它，
+// 整个名字会被 CheckName 拦下。
+func exifMeta(path string) map[string]string {
+	fields := readEXIFFields(path)
+	if len(fields) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	if v := strings.TrimSpace(fields["Make"]); v != "" {
+		out["make"] = v
+	}
+	if v := strings.TrimSpace(fields["Model"]); v != "" {
+		out["model"] = v
+		out["camera"] = v // 易记别名: 用户想的是「相机型号」而不是「Model」
+	}
+	// 优先拍摄时间；若它存在但解析不了（全零是相机常见的“没设时间”），
+	// 仍要回退到 DateTime——否则一张只写了 `0000:00:00` 的图就什么日期
+	// 都拿不到。
+	var t time.Time
+	ok := false
+	for _, cand := range []string{fields["DateTimeOriginal"], fields["DateTime"]} {
+		if t, ok = parseEXIFTime(strings.TrimSpace(cand)); ok {
+			break
+		}
+	}
+	if ok {
+		out["date"] = t.Format("2006-01-02")
+		out["datetime"] = t.Format("2006-01-02_15-04-05")
+		out["year"] = t.Format("2006")
+		out["month"] = t.Format("01")
+		out["day"] = t.Format("02")
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// parseEXIFTime parses EXIF's `YYYY:MM:DD HH:MM:SS` (and tolerates the
+// `YYYY-MM-DD` form some writers emit). EXIF has no timezone, so it is read
+// as local time: treating it as UTC would shift every photo's date by the
+// user's offset and, near midnight, by a whole day.
+func parseEXIFTime(s string) (time.Time, bool) {
+	for _, layout := range []string{
+		"2006:01:02 15:04:05",
+		"2006-01-02 15:04:05",
+		"2006:01:02",
+		"2006-01-02",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // ---- EPUB ----

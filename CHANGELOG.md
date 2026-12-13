@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### 新增 · 图片 EXIF 变成模板变量
+
+以前 EXIF 只喂给 AI（「机型=Canon EOS R6; 时间=…」），不能写进模板。
+现在 `ExtractMeta` 对 `jpg/jpeg/tif/tiff/webp/heic/png` 走同一个
+`readEXIFFields`（和 AI 摘要共用一份解析），给出：
+
+- `<META:date>`：优先 `DateTimeOriginal`，其次 `DateTime`，规范成 `YYYY-MM-DD`
+- `<META:datetime>`：`YYYY-MM-DD_HH-MM-SS`——不含冒号，Windows 文件名不允许
+- `<META:camera>` / `<META:model>` / `<META:make>`：机型与厂商
+- `<META:year>` / `<META:month>` / `<META:day>`：从拍摄日期拆出
+
+全零的 `0000:00:00` 会回退到 `DateTime` 而不是干脆没日期。无 EXIF 的图片
+仍返回 `nil`，模板整体回退原名。GUI 的变量面板、帮助页、README 与 CLI
+用法同步。
+
 ### 修复 · 本地推理服务不再被一个「Key」挡在门外
 
 `NCREAMER_AI_BASE` 指向 `localhost` / `127.0.0.1` / `::1` 时，空 Key 也算

@@ -63,7 +63,7 @@ HI-FI 厂商开始出新的离线播放器，唱片店重新排队，有人开�
 - [x] **单实例 + 外部文件入口**：再点一次图标是把已有窗口提到前面，不是开第二个；在资源管理器里双击、拖到图标上、走"打开方式"，文件都直接进列表
 - [x] **执行前告知 AI 请求量**：有 AI 步骤时，执行按钮旁边写着"将调用 AI N 次"，等多久、花多少心里有数
 - [x] **纯 64 位 / ARM 的现代重制**：没有 cgo，Windows/macOS 是便携包，Linux 另有 `.deb` / `.rpm`；交叉编译一份全平台通用（GUI 是原生界面，由程序自己在 GPU 上绘制，不依赖任何浏览器内核）
-- [ ] EXIF 当变量用：拍摄时间、机型已经读得到（AI 按内容命名时会一并交给模型），但还没有 `<META:date>` 这种能在模板里直接用的变量
+- [x] **EXIF 当变量用**：拍摄时间、机型既是 AI 起名的输入，也能直接写进模板——`<META:date>`、`<META:datetime>`、`<META:camera>`、`<META:year>` / `<META:month>` / `<META:day>`
 - [ ] 音频标签写入（目前只读不写）
 
 ---
@@ -268,6 +268,10 @@ ncreamer -r 'if:*.mp3>>pinyin' 某目录/    # 只有 mp3 转拼音，其他文�
 | `<SEQ>` | 当前文件在处理队列里的序号 |
 | `<Pinyin:NAME>` | 变量内容转拼音 |
 | `<META:title>`、`<META:author>`、`<META:album>`…… | 从 EPUB / MP3 / FLAC / OGG / MP4 / MKV / PDF 里读到的元数据 |
+| `<META:date>` | 日期：音乐/书/文档取元数据，图片取 EXIF 拍摄日 `YYYY-MM-DD` |
+| `<META:datetime>` | 拍摄时间 `YYYY-MM-DD_HH-MM-SS`（不含冒号，Windows 文件名允许） |
+| `<META:camera>` / `<META:model>` / `<META:make>` | 图片 EXIF 的机型 / 厂商 |
+| `<META:year>`、`<META:month>`、`<META:day>` | 从拍摄日期拆出的年 / 月 / 日 |
 | `<NFO:title>`、`<NFO:showtitle>`、`<NFO:year>`、`<NFO:season>`、`<NFO:episode>`、`<NFOName>` | 仅供 `nfo` 规则：同文件夹 `.nfo` 里与当前文件编号对应那一集的标题/剧名/年份等 |
 | `<AI:指示>` | 调用 AI 按指示生成名字片段 |
 
@@ -403,7 +407,6 @@ cd gui && go test -run TestE2E -v .        # 真实文件端到端
 
 已完成的新功能见上方的[功能列表](#功能列表)，未做的都在这里：
 
-- EXIF 变成模板变量（现在只喂给 AI，不能写进模板）
 - 音频标签写入（目前只读不写）
 - 设置页改进：AI 配置按已配置/未配置折叠、主色实时预览条
 
