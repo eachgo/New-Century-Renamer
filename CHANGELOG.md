@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+### 新增 · 多批次撤销、CLI `-json` 与预设互通
+
+撤销日志从“一批”变成“一个栈”（默认保留最近 20 批，栈顶最新）：
+
+- `ncreamer undo` 每次退掉最新的一批，可以逐批一直退回；
+- `ncreamer undo -list` 列出可撤销的批次（最新在前），`-steps N` 连退 N 批；
+- GUI 的按钮在多批时显示「撤销上次（N 个，共 M 批）」；
+- 旧格式（只有 `time` + `renames`）的日志照常能读能撤；新格式仍保留
+  这两个兼容字段指向栈顶，旧版程序读到也不会坏。
+
+CLI 主命令与 `import` 子命令新增 `-json`：输出
+`{applied, plan, summary, errors}`，执行阶段给人看的进度行会被静音，
+保证 stdout 是一份完整可解析的文档。
+
+GUI 流程对话框里每张卡片新增「导出」：把步骤渲染成 `{"rules": [...]}`，
+`ncreamer -p` 直接能用。`presets/` 新增 `music-meta` / `tv-nfo` /
+`photo-exif` / `download-clean` 四个开箱预设，均附带“可被 `core.ParseRules`
+完整解析”的测试。
+
 ### 新增 · AI 结果跨预览缓存，与可选图片输入
 
 预览一次、改个下游步骤（序号、清洗）、再预览，是最常见的操作顺序。

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -445,6 +448,12 @@ func (a *app) flowDialog(c *ui.Context) {
 							if card.Clicked() {
 								a.applyFlow(f, true)
 							}
+							// 导出成 CLI 预设:同一串步骤在 GUI 里排好、在命令行里重跑。
+							// 内置预设也允许导出——用户想把它当模板改一改是常事。
+							if softButton(c, "导出", true).Radius(6).Shrink(0).
+								Tooltip("导出成 CLI 预设 JSON，ncreamer -p 可直接用").Clicked() {
+								a.startExportFlow(f.Name)
+							}
 							// 删除是卡片的兄弟,不是子节点。预设没有删除按钮
 							// (删了下次还会回来,所以根本不该有这条路)。
 							if f.Builtin {
@@ -489,4 +498,105 @@ func flowSummary(f flow) string {
 		return "（空流程）"
 	}
 	return strings.Join(names, " → ")
+}
+
+// flowPresetRules 把一条流程渲染成 CLI 规则 spec 列表。
+//
+// 这是 GUI 与 CLI 之间唯一的约定:CLI 的 -p 只认 {"rules": [...]}。
+// 不导 "opID + 参数字典" 那套(设置文件里的格式),因为它只有本程序
+// 能读;规则 spec 是两边共用的一份语言,导出之后 `ncreamer -p` 立刻能用。
+func flowPresetRules(f flow) []string {
+	out := make([]string, 0, len(f.Steps))
+	for _, r := range f.rules() {
+		if s := r.fullSpec(); strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// flowPresetJSON 是 -p 认的形状。单独定义成结构体而不是 map,是为了
+// 导出时的键顺序稳定(用户会把它放进 git)。
+type flowPresetJSON struct {
+	Rules []string `json:"rules"`
+}
+
+// startExportFlow 把一条流程导出成 CLI 预设文件。
+func (a *app) startExportFlow(name string) {
+	if a.busy {
+		return
+	}
+	var target *flow
+	for _, f := range a.allFlows() {
+		if f.Name == name {
+			ff := f
+			target = &ff
+			break
+		}
+	}
+	if target == nil {
+		a.status = "找不到流程「" + name + "」"
+		return
+	}
+	rules := flowPresetRules(*target)
+	if len(rules) == 0 {
+		a.status = "这条流程没有可导出的步骤"
+		return
+	}
+	a.busy = true
+	a.update()
+	go func() {
+		out, err := a.saveDialog(mygo.SaveDialogOptions{
+			Parent:      a.win,
+			Title:       "导出为 CLI 预设",
+			DefaultPath: presetFileName(name),
+		})
+		a.onUI(func() { a.finishExportFlow(out, err, rules) })
+	}()
+}
+
+// presetFileName 把流程名变成安全的文件名:预设是给命令行用的,
+// 名字里带 / 或 : 会让它落在意料之外的目录里。
+func presetFileName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		switch {
+		case r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' ||
+			r == '"' || r == '<' || r == '>' || r == '|' || r < 0x20:
+			b.WriteRune('-')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" {
+		s = "preset"
+	}
+	return s + ".json"
+}
+
+func (a *app) finishExportFlow(out string, err error, rules []string) {
+	a.busy = false
+	if err != nil {
+		a.status = "导出预设失败：" + err.Error()
+		a.update()
+		return
+	}
+	if out == "" {
+		a.update()
+		return
+	}
+	b, mErr := json.MarshalIndent(flowPresetJSON{Rules: rules}, "", "  ")
+	if mErr != nil {
+		a.status = "导出预设失败：" + mErr.Error()
+		a.update()
+		return
+	}
+	if err := os.WriteFile(out, append(b, '\n'), 0o644); err != nil {
+		a.status = "导出预设失败：" + err.Error()
+		a.update()
+		return
+	}
+	a.status = fmt.Sprintf("已导出预设 %s（ncreamer -p 可直接用）", out)
+	a.update()
 }

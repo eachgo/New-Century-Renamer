@@ -1,0 +1,8 @@
+{
+  "rules": [
+    "cc=t2s",
+    "replace=[\\[\\](){}【】<>],,regex",
+    "sanitize",
+    "truncate=80"
+  ]
+}

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"ncreamer/core"
 )
 
 var binPath string
@@ -370,5 +373,174 @@ func TestApplyJournalFinalWriteFailurePointsAtPartial(t *testing.T) {
 	}
 	if !hasName(t, dir, "a.txt") || hasName(t, dir, "A.TXT") {
 		t.Fatalf("撤销后名字不对：%v", names(t, dir))
+	}
+}
+
+// ---- 预设与 -json ----
+
+// 仓库里 presets/ 下的每一个预设都必须能被 core.ParseRules 完整解析:
+// 预设是给用户复制粘贴的第一份样本,里面有一个写错的规则,用户会以为
+// 是自己的文件有问题。
+func TestAllBundledPresetsParse(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "presets", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Fatal("没有找到 presets/*.json")
+	}
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var preset struct {
+			Rules []string `json:"rules"`
+		}
+		if err := json.Unmarshal(raw, &preset); err != nil {
+			t.Errorf("%s: JSON 解析失败：%v", p, err)
+			continue
+		}
+		if len(preset.Rules) == 0 {
+			t.Errorf("%s: 没有规则", p)
+			continue
+		}
+		if _, err := core.ParseRules(preset.Rules); err != nil {
+			t.Errorf("%s: 规则解析失败：%v（%v）", p, err, preset.Rules)
+		}
+	}
+}
+
+// -json 的输出必须是可解析的结构化数据,字段齐全。
+func TestJSONOutputIsParseable(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "ABC.txt", "x")
+	write(t, dir, "DEF.txt", "y")
+	r := run(t, dir, "-json", "-r", "case=lower", ".")
+	if r.code != 0 {
+		t.Fatalf("预览应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	var out struct {
+		Applied bool `json:"applied"`
+		Plan    []struct {
+			Dir     string `json:"dir"`
+			Old     string `json:"old"`
+			New     string `json:"new"`
+			Changed bool   `json:"changed"`
+		} `json:"plan"`
+		Summary struct {
+			Files   int `json:"files"`
+			Changed int `json:"changed"`
+			Errors  int `json:"errors"`
+		} `json:"summary"`
+		Errors []string `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+		t.Fatalf("-json 输出不是合法 JSON：%v\n%s", err, r.stdout)
+	}
+	if out.Applied {
+		t.Fatal("预览时 applied 应为 false")
+	}
+	if out.Summary.Files != 2 || out.Summary.Changed != 2 {
+		t.Fatalf("summary 不对: %+v", out.Summary)
+	}
+	if len(out.Plan) != 2 {
+		t.Fatalf("plan 应有 2 条, got %d", len(out.Plan))
+	}
+	for _, op := range out.Plan {
+		if op.Dir == "" || op.Old == "" || op.New == "" {
+			t.Fatalf("plan 条目缺字段: %+v", op)
+		}
+		if !op.Changed {
+			t.Fatalf("大小写改名应标记 changed: %+v", op)
+		}
+	}
+}
+
+// -json -apply 之后 summary 要有真实的执行计数,而且磁盘上真的改了。
+func TestJSONApplyReportsCounts(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "ABC.txt", "x")
+	r := run(t, dir, "-json", "-apply", "-r", "case=lower", "ABC.txt")
+	if r.code != 0 {
+		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	var out struct {
+		Applied bool `json:"applied"`
+		Summary struct {
+			Renamed int `json:"renamed"`
+			Failed  int `json:"failed"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+		t.Fatalf("-json 输出不是合法 JSON：%v\n%s", err, r.stdout)
+	}
+	if !out.Applied || out.Summary.Renamed != 1 || out.Summary.Failed != 0 {
+		t.Fatalf("执行计数不对: %+v", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "abc.txt")); err != nil {
+		t.Fatalf("磁盘上应已改名: %v", err)
+	}
+}
+
+// import 子命令也支持 -json。
+func TestImportJSONOutput(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "ABC.txt", "x")
+	// 先导出一张清单,再 import -json 读回来(预览)。
+	if r := run(t, dir, "export", "-o", "list.csv", "."); r.code != 0 {
+		t.Fatalf("export 失败: %s%s", r.stdout, r.stderr)
+	}
+	r := run(t, dir, "import", "-json", "list.csv")
+	if r.code != 0 {
+		t.Fatalf("import -json 应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	var out struct {
+		Applied bool `json:"applied"`
+		Summary struct {
+			Files int `json:"files"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+		t.Fatalf("import -json 输出不是合法 JSON：%v\n%s", err, r.stdout)
+	}
+	if out.Applied || out.Summary.Files != 1 {
+		t.Fatalf("import 预览结果不对: %+v", out)
+	}
+}
+
+// 多批次撤销在 CLI 上:-list 列出批次,-steps 连续回退。
+func TestCLIUndoListAndSteps(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		write(t, dir, name, name)
+		if r := run(t, dir, "-apply", "-journal", journal, "-r",
+			fmt.Sprintf("replace=f%d,g%d", i, i), name); r.code != 0 {
+			t.Fatalf("第 %d 批失败: %s%s", i, r.stdout, r.stderr)
+		}
+	}
+	r := run(t, dir, "undo", "-journal", journal, "-list")
+	if r.code != 0 {
+		t.Fatalf("undo -list 应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("应列出 3 批, got %d:\n%s", len(lines), r.stdout)
+	}
+	if !strings.HasPrefix(lines[0], "1\t") {
+		t.Fatalf("最新的一批应是第 1 行, got %q", lines[0])
+	}
+
+	r = run(t, dir, "undo", "-journal", journal, "-steps", "2")
+	if r.code != 0 {
+		t.Fatalf("undo -steps 2 应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	// f1、f2 退回原名；f0 还在 g0。
+	for _, want := range []string{"f1.txt", "f2.txt", "g0.txt"} {
+		if _, err := os.Stat(filepath.Join(dir, want)); err != nil {
+			t.Fatalf("%s 应存在: %v", want, err)
+		}
 	}
 }

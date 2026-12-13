@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+
+	"ncreamer/core"
 )
 
 // flowApp 造一个带三条步骤的 app:预置、带参数、跨分组各一条。
@@ -226,5 +229,55 @@ func TestDeleteFlowOnlyAffectsUserFlows(t *testing.T) {
 	a.deleteFlow(intents[0].label)
 	if len(a.settings.Flows) != 1 {
 		t.Errorf("删预设名不该影响用户流程,实际 %d 条", len(a.settings.Flows))
+	}
+}
+
+// 导出的预设 JSON 必须能被 CLI 的 -p 直接读:两边共用的是规则 spec,
+// 不是设置文件里的"opID + 参数字典"。
+func TestFlowExportProducesCLICompatibleJSON(t *testing.T) {
+	a := flowApp(t)
+	f := flowFromRules("导出测试", a.steps)
+
+	rules := flowPresetRules(f)
+	if len(rules) != len(a.steps) {
+		t.Fatalf("导出 %d 条规则,期望 %d", len(rules), len(a.steps))
+	}
+	for _, spec := range rules {
+		if strings.TrimSpace(spec) == "" {
+			t.Fatalf("导出里出现空规则: %v", rules)
+		}
+	}
+
+	b, err := json.Marshal(flowPresetJSON{Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 形状必须与 CLI -p 读的一致:{"rules": [...]}
+	var preset struct {
+		Rules []string `json:"rules"`
+	}
+	if err := json.Unmarshal(b, &preset); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := core.ParseRules(preset.Rules)
+	if err != nil {
+		t.Fatalf("导出的规则 CLI 解析失败: %v（%v）", err, preset.Rules)
+	}
+	if len(parsed) != len(a.steps) {
+		t.Fatalf("CLI 解析出 %d 条规则,期望 %d", len(parsed), len(a.steps))
+	}
+}
+
+// 流程名里的非法文件名字符要变成 -,否则预设会落在意料之外的目录。
+func TestPresetFileNameSanitizes(t *testing.T) {
+	got := presetFileName("我的/流程:测试")
+	if strings.ContainsAny(got, `/\:`) {
+		t.Fatalf("文件名仍含非法字符: %q", got)
+	}
+	if !strings.HasSuffix(got, ".json") {
+		t.Fatalf("应以 .json 结尾: %q", got)
+	}
+	if got := presetFileName("   "); got != "preset.json" {
+		t.Fatalf("空名字应回退到 preset.json, got %q", got)
 	}
 }

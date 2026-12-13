@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -446,5 +447,160 @@ func TestJournalWriteLeavesNoTempFiles(t *testing.T) {
 	}
 	if len(jf.Renames) != 1 || jf.Renames[0].FP == nil {
 		t.Fatalf("日志应带指纹: %+v", jf.Renames)
+	}
+}
+
+// 连续三批更名后逐批撤销三次,必须全部还原;而且每一批只退自己那一批。
+func TestMultiBatchUndoRestoresEachBatchInTurn(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+
+	// 三批互不相干的文件,各自改成不同名字。
+	batches := [][2]string{{"a.txt", "A1.txt"}, {"b.txt", "B1.txt"}, {"c.txt", "C1.txt"}}
+	for _, b := range batches {
+		p := filepath.Join(dir, b[0])
+		if err := os.WriteFile(p, []byte(b[0]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		plan := []RenameOp{{Dir: dir, OldName: b[0], NewName: b[1]}}
+		if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum, ok := ReadJournalSummary(journal)
+	if !ok {
+		t.Fatal("三批之后应可撤销")
+	}
+	if sum.Batches != 3 {
+		t.Fatalf("应记 3 批, got %d", sum.Batches)
+	}
+
+	// 逐批撤销:最新的那批先退。
+	for i := len(batches) - 1; i >= 0; i-- {
+		b := batches[i]
+		if err := UndoJournal(journal); err != nil {
+			t.Fatalf("撤销第 %d 批失败: %v", i+1, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, b[0])); err != nil {
+			t.Fatalf("第 %d 批的旧名应已回来: %v", i+1, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, b[1])); !os.IsNotExist(err) {
+			t.Fatalf("第 %d 批的新名应已消失", i+1)
+		}
+		// 更早的批次还没动:它们的新名字还在。
+		for j := 0; j < i; j++ {
+			if _, err := os.Stat(filepath.Join(dir, batches[j][1])); err != nil {
+				t.Fatalf("撤销第 %d 批时误动了第 %d 批", i+1, j+1)
+			}
+		}
+	}
+	if n := JournalCount(journal); n != 0 {
+		t.Fatalf("全部撤销后不该还有可撤销记录, got %d", n)
+	}
+}
+
+// 旧格式(只有 time + renames)必须照常能撤销。
+func TestLegacySingleBatchJournalStillUndoes(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "legacy.json")
+	p := filepath.Join(dir, "旧.txt")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := []RenameOp{{Dir: dir, OldName: "旧.txt", NewName: "新.txt"}}
+	if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 把新格式压回旧格式:去掉 history,只留 time/renames。
+	raw, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var full map[string]any
+	if err := json.Unmarshal(raw, &full); err != nil {
+		t.Fatal(err)
+	}
+	delete(full, "history")
+	legacy, _ := json.MarshalIndent(full, "", "  ")
+	if err := os.WriteFile(journal, append(legacy, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := JournalCount(journal); n != 1 {
+		t.Fatalf("旧格式日志应可撤销 1 条, got %d", n)
+	}
+	if err := UndoJournal(journal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("旧格式日志撤销后旧名应回来: %v", err)
+	}
+}
+
+// 超过上限时截断最旧的批次,但栈顶永远是最新的那批。
+func TestJournalHistoryTruncatesOldest(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+	total := journalHistoryLimit + 5
+	for i := 0; i < total; i++ {
+		ops := []RenameOp{{Dir: dir, OldName: "x.txt", NewName: fmt.Sprintf("x%d.txt", i)}}
+		if err := WriteJournal(journal, ops); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j := readJournalFile(journal)
+	if len(j.History) != journalHistoryLimit {
+		t.Fatalf("历史应截到 %d 批, got %d", journalHistoryLimit, len(j.History))
+	}
+	top := j.History[len(j.History)-1]
+	if top.Renames[0].NewName != fmt.Sprintf("x%d.txt", total-1) {
+		t.Fatalf("栈顶应是最后一批, got %q", top.Renames[0].NewName)
+	}
+}
+
+// -steps N 连续回退 N 批。
+func TestUndoJournalSteps(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+	for i := 0; i < 3; i++ {
+		old := filepath.Join(dir, fmt.Sprintf("f%d.txt", i))
+		os.WriteFile(old, []byte(old), 0o644)
+		plan := []RenameOp{{Dir: dir, OldName: filepath.Base(old), NewName: fmt.Sprintf("g%d.txt", i)}}
+		if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := UndoJournalSteps(journal, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Restored) != 2 {
+		t.Fatalf("应退回 2 个, got %v", rep.Restored)
+	}
+	if n := JournalCount(journal); n != 1 {
+		t.Fatalf("还剩 1 批可撤, got %d", n)
+	}
+}
+
+func TestListJournalBatches(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "j.json")
+	for i := 0; i < 2; i++ {
+		old := filepath.Join(dir, fmt.Sprintf("h%d.txt", i))
+		os.WriteFile(old, []byte(old), 0o644)
+		plan := []RenameOp{{Dir: dir, OldName: filepath.Base(old), NewName: fmt.Sprintf("i%d.txt", i)}}
+		if _, err := ApplyPlanReport(plan, journal, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := ListJournalBatches(journal)
+	if len(list) != 2 {
+		t.Fatalf("应列出 2 批, got %v", list)
+	}
+	if list[0].Index != 1 || list[1].Index != 2 {
+		t.Fatalf("最新的一批应是第 1 行, got %+v", list)
+	}
+	if list[0].Count != 1 {
+		t.Fatalf("每批 1 个文件, got %d", list[0].Count)
 	}
 }

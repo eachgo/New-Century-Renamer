@@ -590,6 +590,11 @@ func (a *app) statusBar(c *ui.Context) {
 			undoLabel := "撤销上次"
 			if canUndo {
 				undoLabel = fmt.Sprintf("撤销上次（%d 个）", len(sum.Names))
+				if sum.Batches > 1 {
+					// 只有一批时"共 1 批可撤"是噪音;两批以上才值得说,
+					// 因为它解释了"再按一次会退到更早那一批"。
+					undoLabel = fmt.Sprintf("撤销上次（%d 个，共 %d 批）", len(sum.Names), sum.Batches)
+				}
 			}
 			undoBtn := outlinedButton(c, undoLabel, !a.busy && canUndo).Tooltip(a.undoTip(sum))
 			if undoBtn.Clicked() {

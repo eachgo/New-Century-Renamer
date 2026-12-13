@@ -53,7 +53,14 @@ func usage() {
   -apply         实际执行(默认只预览)
   -journal F     指定日志文件(默认 .ncreamer-journal.json; 仅 -apply 时写入)
   -recursive     目录参数时递归列举
+  -json          输出结构化 JSON（applied / plan / summary / errors），便于脚本解析
   -v             版本
+
+子命令:
+  ncreamer undo  [-journal F] [-list] [-steps N]
+                 退掉最新一批更名；-list 列出可撤销的批次，-steps N 连退 N 批
+  ncreamer export [-o list.csv] 文件...   导出 CSV 清单
+  ncreamer import [-apply] [-json] list.csv  读回清单并改名
 
 选项可以写在文件路径之前或之后；文件名本身以 - 开头时，用 -- 结束选项。
 例如: ncreamer a.txt -r case=upper
@@ -98,11 +105,25 @@ func main() {
 		fs := flag.NewFlagSet("import", flag.ExitOnError)
 		apply := fs.Bool("apply", false, "实际执行")
 		journal := fs.String("journal", ".ncreamer-journal.json", "日志文件")
+		asJSON := fs.Bool("json", false, "输出结构化 JSON（便于脚本解析）")
 		parseFlags(fs, os.Args[2:])
 		if fs.NArg() != 1 {
-			fatal(fmt.Errorf("用法：ncreamer import [-apply] list.csv"))
+			fatal(fmt.Errorf("用法：ncreamer import [-apply] [-json] list.csv"))
 		}
 		plan, errs := core.ImportCSV(fs.Arg(0))
+		if *asJSON {
+			if !*apply {
+				emitJSON(buildResult(false, plan, nil, errs))
+				return
+			}
+			var rep core.ApplyReport
+			var applyErr error
+			withStdoutSilenced(func() {
+				rep, applyErr = core.ApplyPlanReport(plan, *journal, nil)
+			})
+			emitJSON(buildResult(true, plan, &rep, append(errs, applyErr)))
+			os.Exit(exitCodeFor(rep, applyErr))
+		}
 		for _, e := range errs {
 			fmt.Fprintln(os.Stderr, "问题：", e)
 		}
@@ -128,9 +149,35 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "undo" {
 		fs := flag.NewFlagSet("undo", flag.ExitOnError)
 		journal := fs.String("journal", ".ncreamer-journal.json", "日志文件")
+		list := fs.Bool("list", false, "列出可撤销的批次，不改动任何文件")
+		steps := fs.Int("steps", 1, "连续回退多少批（默认 1）")
 		parseFlags(fs, os.Args[2:])
-		if err := core.UndoJournal(*journal); err != nil {
+		if *list {
+			batches := core.ListJournalBatches(*journal)
+			if len(batches) == 0 {
+				fmt.Println("没有可撤销的记录")
+				return
+			}
+			for _, b := range batches {
+				when := "时间未知"
+				if !b.Time.IsZero() {
+					when = b.Time.Format("2006-01-02 15:04:05")
+				}
+				fmt.Printf("%d\t%s\t%d 个文件\n", b.Index, when, b.Count)
+			}
+			return
+		}
+		rep, err := core.UndoJournalSteps(*journal, *steps)
+		if err != nil {
 			fatal(err)
+		}
+		if len(rep.Failed) > 0 {
+			// 部分失败:退回去的那几个已经退了,失败的要逐条说清楚。
+			// 退出码非零,脚本不会被"撤销完成"骗过去。
+			for _, f := range rep.Failed {
+				fmt.Fprintln(os.Stderr, "未撤销：", f)
+			}
+			os.Exit(1)
 		}
 		return
 	}
@@ -142,6 +189,7 @@ func main() {
 		journal   string
 		recursive bool
 		showVer   bool
+		asJSON    bool
 	)
 	fs := flag.NewFlagSet("ncreamer", flag.ExitOnError)
 	fs.Var(&ruleArgs, "r", "规则，可重复")
@@ -150,6 +198,7 @@ func main() {
 	fs.StringVar(&journal, "journal", ".ncreamer-journal.json", "日志文件")
 	fs.BoolVar(&recursive, "recursive", false, "递归")
 	fs.BoolVar(&showVer, "v", false, "版本")
+	fs.BoolVar(&asJSON, "json", false, "输出结构化 JSON（便于脚本解析）")
 	fs.Usage = func() { usage() }
 	parseFlags(fs, os.Args[1:])
 	if showVer {
@@ -190,7 +239,21 @@ func main() {
 		fatal(err)
 	}
 
-	plan, _ := core.RunPipeline(rules, files)
+	plan, runErrs := core.RunPipeline(rules, files)
+
+	if asJSON {
+		if !apply {
+			emitJSON(buildResult(false, plan, nil, runErrs))
+			return
+		}
+		var rep core.ApplyReport
+		var applyErr error
+		withStdoutSilenced(func() {
+			rep, applyErr = core.ApplyPlanReport(plan, journal, nil)
+		})
+		emitJSON(buildResult(true, plan, &rep, append(runErrs, applyErr)))
+		os.Exit(exitCodeFor(rep, applyErr))
+	}
 
 	// preview
 	changed := 0
