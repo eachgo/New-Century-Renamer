@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### 发版 · v0.1.12
+
+CLI 的兜底版本号与 `gui/mygo.json` 都升到 0.1.12（Release 工作流会用
+tag 覆盖 `mygo.json`，CLI 那个常量是编译期的兜底值，得手工跟）。
+
 ### 修复 · 发版前收口（v0.1.12）
 
 - `presets/tv-nfo.json` 的模板漏了 `<.EXT>`：显式模板不会自动补
