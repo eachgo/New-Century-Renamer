@@ -17,7 +17,7 @@ import (
 )
 
 // version 为变量以便 build.ps1 用 -ldflags -X 注入
-var version = "0.1.11"
+var version = "0.1.12"
 
 func usage() {
 	fmt.Print(`ncreamer ` + version + ` - 跨向更名器 New Century Renamer
@@ -53,7 +53,7 @@ func usage() {
   -apply         实际执行(默认只预览)
   -journal F     指定日志文件(默认 .ncreamer-journal.json; 仅 -apply 时写入)
   -recursive     目录参数时递归列举
-  -dirs          改名目录本身，不展开内部文件（与 -recursive 互斥）
+  -dirs          改名给定目录下的子目录（传入目录本身不动，不展开内部文件；与 -recursive 互斥）
   -json          输出结构化 JSON（applied / plan / summary / errors），便于脚本解析
   -v             版本
 
@@ -81,7 +81,7 @@ func main() {
 		if fs.NArg() == 0 {
 			fatal(fmt.Errorf("用法：ncreamer export [-o list.csv] 文件..."))
 		}
-		files, err := expandInputs(fs.Args(), false)
+		files, err := expandInputs(fs.Args(), false, "")
 		if err != nil {
 			fatal(err)
 		}
@@ -201,7 +201,7 @@ func main() {
 	fs.BoolVar(&apply, "apply", false, "实际执行")
 	fs.StringVar(&journal, "journal", ".ncreamer-journal.json", "日志文件")
 	fs.BoolVar(&recursive, "recursive", false, "递归")
-	fs.BoolVar(&dirs, "dirs", false, "改名目录本身，不展开内部文件")
+	fs.BoolVar(&dirs, "dirs", false, "改名给定目录下的子目录（传入目录本身不动，不展开内部文件；与 -recursive 互斥）")
 	fs.BoolVar(&showVer, "v", false, "版本")
 	fs.BoolVar(&asJSON, "json", false, "输出结构化 JSON（便于脚本解析）")
 	fs.Usage = func() { usage() }
@@ -228,7 +228,7 @@ func main() {
 	// 互斥先于 usage:两个开关同时给是用法错误,给一整屏帮助不如直接
 	// 说清它们为什么不能并存。
 	if dirs && recursive {
-		fatal(fmt.Errorf("-dirs 与 -recursive 互斥：一个要改名目录本身，一个要展开里面的文件"))
+		fatal(fmt.Errorf("-dirs 与 -recursive 互斥：一个要改名子目录本身，一个要展开里面的文件"))
 	}
 
 	rules, err := core.ParseRules(ruleArgs)
@@ -249,7 +249,7 @@ func main() {
 	if dirs {
 		files, err = expandDirs(patterns)
 	} else {
-		files, err = expandInputs(patterns, recursive)
+		files, err = expandInputs(patterns, recursive, journal)
 	}
 	if err != nil {
 		fatal(err)
@@ -514,15 +514,109 @@ func expandDirs(patterns []string) ([]string, error) {
 	return out, nil
 }
 
-func expandInputs(patterns []string, recursive bool) ([]string, error) {
+// defaultJournalName 是 -journal 的默认值,也是"目录扫描时要跳过谁"的
+// 依据:默认日志 + 增量日志(.partial)在同一个目录里。
+const defaultJournalName = ".ncreamer-journal.json"
+
+// journalPathsToSkip 是"扫目录时不能当文件加进来"的那几个路径。
+//
+// 撤销日志就躺在被改名的目录里(CLI 默认写在当前目录)。`ncreamer -apply
+// -r 'template=<CRC32>' .` 这种命令会把它自己也当成待改名文件:改完之后
+// 日志跟着改名,下一次 `undo` 就找不到它,整批再也退不回去。
+//
+// 默认名字要按"被扫描的每个目录"各算一份:-journal 的默认值是相对路径
+// `.ncreamer-journal.json`,它的意思一直是"进程工作目录下的那一本",
+// 但用户扫描的目录往往不是工作目录。只按工作目录算,`ncreamer -r … 某目录/`
+// 扫出来的 `某目录/.ncreamer-journal.json` 就漏过去了。
+func journalPathsToSkip(journal string, dirs []string) map[string]bool {
+	skip := map[string]bool{}
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		skip[absClean(p)] = true
+	}
+	names := []string{journal}
+	if names[0] == "" {
+		names = nil
+	}
+	if !filepath.IsAbs(journal) && journal != "" {
+		// 相对路径:工作目录下那一本,加上每个被扫描目录下的同名文件。
+		for _, d := range dirs {
+			names = append(names, filepath.Join(d, journal))
+		}
+	}
+	// 默认名字永远跳过:即使这一轮用的是别的 -journal,那个默认文件
+	// 也是别人的撤销记录,同样不该被顺手改掉。
+	for _, d := range dirs {
+		names = append(names, filepath.Join(d, defaultJournalName))
+	}
+	names = append(names, defaultJournalName)
+	for _, n := range names {
+		add(n)
+		add(n + ".partial")
+	}
+	return skip
+}
+
+// absClean 把路径规整成"可以拿来比较"的绝对路径。失败时退回 Clean:
+// 比不出结果总好过 panic,而且这一步只是用来跳过日志文件。
+func absClean(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+// expandInputs lists the files a run should consider. journal names the log
+// this run will write, so the scan can leave it (and its .partial) alone.
+//
+// 显式写在命令行上的文件不拦:用户点名要改某个文件,那是他的决定。
+// 只有"扫目录"这条路会跳过——那条路是程序自己在猜"这里有哪些文件",
+// 猜进来的日志不是用户的意图。
+func expandInputs(patterns []string, recursive bool, journal string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
+	// 先收集"这一轮会扫哪些目录",日志跳过表要按它们各算一份。
+	// 递归时要连子目录一起收:一个深两层的目录里也可能躺着一本日志。
+	var scanDirs []string
+	collect := func(d string) {
+		scanDirs = append(scanDirs, d)
+		if !recursive {
+			return
+		}
+		filepath.WalkDir(d, func(p string, de os.DirEntry, err error) error {
+			if err == nil && de.IsDir() && p != d {
+				scanDirs = append(scanDirs, p)
+			}
+			return nil
+		})
+	}
+	for _, pat := range patterns {
+		if st, err := os.Stat(pat); err == nil && st.IsDir() {
+			collect(pat)
+		}
+	}
+	skip := journalPathsToSkip(journal, scanDirs)
+	// add 不带过滤:显式写在命令行上的文件是用户的决定,不能被"猜"掉。
 	add := func(p string) {
 		p = filepath.Clean(p)
 		if !seen[p] {
 			seen[p] = true
 			out = append(out, p)
 		}
+	}
+	// addScanned 是"扫目录"那条路:它跳过撤销日志。
+	//
+	// skip 里存的是绝对路径(日志路径可能是相对的,也可能是绝对的,而扫
+	// 出来的 p 跟着调用方的工作目录走)。比较前统一成绝对路径,否则
+	// `ncreamer -r … .` 扫出来的 "./.ncreamer-journal.json" 与 skip 里的
+	// 绝对路径永远对不上。
+	addScanned := func(p string) {
+		if skip[absClean(p)] {
+			return
+		}
+		add(p)
 	}
 	for _, pat := range patterns {
 		// a literal existing path wins over glob interpretation, so
@@ -533,7 +627,7 @@ func expandInputs(patterns []string, recursive bool) ([]string, error) {
 				if recursive {
 					filepath.WalkDir(pat, func(p string, d os.DirEntry, err error) error {
 						if err == nil && !d.IsDir() {
-							add(p)
+							addScanned(p)
 						}
 						return err
 					})
@@ -544,7 +638,7 @@ func expandInputs(patterns []string, recursive bool) ([]string, error) {
 					}
 					for _, e := range ents {
 						if !e.IsDir() {
-							add(filepath.Join(pat, e.Name()))
+							addScanned(filepath.Join(pat, e.Name()))
 						}
 					}
 				}

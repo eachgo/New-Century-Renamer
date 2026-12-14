@@ -711,3 +711,119 @@ func TestDirsRenamesNestedOverTwoPasses(t *testing.T) {
 		t.Fatalf("应得到 outer/inner: %v", err)
 	}
 }
+
+// tv-nfo.json 必须保住扩展名。
+//
+// 预设里写的是显式模板(`nfo=<NFO:showtitle> - S… - <NFO:title>`),而
+// 显式模板不会自动补 <NFOName><.EXT>——漏掉 <(.EXT)> 就会把 01.mkv 改成
+// 一个没有扩展名的文件,媒体播放器再也认不出它。这条用真实预设跑一遍,
+// 断言结果仍以 .mkv 结尾。
+func TestTVNFOPresetKeepsExtension(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "presets", "tv-nfo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preset struct {
+		Rules []string `json:"rules"`
+	}
+	if err := json.Unmarshal(raw, &preset); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := core.ParseRules(preset.Rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	// 一集 NFO + 一个空文件;内容不重要,编号与标题才重要。
+	if err := os.WriteFile(filepath.Join(dir, "tvshow.nfo"), []byte(
+		`<tvshow><showtitle>Dark</showtitle><season>1</season>
+<episodedetails><season>1</season><episode>1</episode><title>Secrets</title></episodedetails>
+</tvshow>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ep := filepath.Join(dir, "01.mkv")
+	if err := os.WriteFile(ep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, errs := core.RunPipeline(rules, []string{ep})
+	for _, e := range errs {
+		t.Fatalf("预设跑出错误: %v", e)
+	}
+	if len(plan) != 1 {
+		t.Fatalf("期望 1 条计划, got %d", len(plan))
+	}
+	got := plan[0].NewName
+	if !strings.HasSuffix(got, ".mkv") {
+		t.Fatalf("预设丢了扩展名: %q", got)
+	}
+	if got != "Dark - S01E01 - Secrets.mkv" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// 目录扫描必须跳过撤销日志本身。
+//
+// `ncreamer -apply -r 'template=<CRC32>' .` 会把 .ncreamer-journal.json
+// 当成待改名文件:改完之后日志跟着改名,下一次 undo 找不到它,整批
+// 再也退不回去。默认名与 .partial 都要跳过。
+func TestDirScanSkipsJournalFiles(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "a.txt", "x")
+	write(t, dir, "b.txt", "y")
+	write(t, dir, ".ncreamer-journal.json", "{}")
+	write(t, dir, ".ncreamer-journal.json.partial", "{}")
+
+	// 预览:计划里不能出现那两个日志文件。
+	r := run(t, dir, "-r", "case=upper", ".")
+	if r.code != 0 {
+		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	if strings.Contains(r.stdout, ".ncreamer-journal.json") {
+		t.Fatalf("目录扫描把撤销日志当成了待改名文件:\n%s", r.stdout)
+	}
+
+	// 真的执行:日志文件在磁盘上必须原样还在,名字不能变。
+	r = run(t, dir, "-apply", "-journal", filepath.Join(dir, "j.json"),
+		"-r", "case=upper", ".")
+	if r.code != 0 {
+		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	for _, n := range []string{".ncreamer-journal.json", ".ncreamer-journal.json.partial"} {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Fatalf("%s 应当原样留在原地: %v", n, err)
+		}
+	}
+}
+
+// 显式点名一个文件时不拦:那是用户的决定,不是扫描猜出来的。
+func TestExplicitJournalPathIsNotSkipped(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, ".ncreamer-journal.json", "{}")
+	r := run(t, dir, "-r", "case=upper", ".ncreamer-journal.json")
+	if r.code != 0 {
+		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "1 个将更名") {
+		t.Fatalf("显式点名的文件应当被处理:\n%s", r.stdout)
+	}
+}
+
+// -recursive 那条路也要跳过日志:递归扫到一个深目录里的日志同样危险。
+func TestRecursiveScanSkipsJournalFiles(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, sub, "a.txt", "x")
+	write(t, sub, ".ncreamer-journal.json", "{}")
+	r := run(t, dir, "-recursive", "-r", "case=upper", dir)
+	if r.code != 0 {
+		t.Fatalf("应退出 0，实际 %d：%s%s", r.code, r.stdout, r.stderr)
+	}
+	if strings.Contains(r.stdout, ".ncreamer-journal.json") {
+		t.Fatalf("-recursive 把撤销日志当成了待改名文件:\n%s", r.stdout)
+	}
+}
