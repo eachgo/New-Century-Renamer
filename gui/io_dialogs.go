@@ -32,6 +32,17 @@ func revealInFileManager(path string) {
 
 // ---- right pane: file table with drop zone ----
 
+// restoreStatusAfterCancel 收尾"用户在系统对话框里点了取消"。
+//
+// 以前这里把 a.status 清成空串,而底栏在空状态时渲染的是硬编码的
+// "还没有文件"——清单里明明有文件,底栏却说你还没有文件。取消不是
+// 一次状态变更,它该做的是把状态**放回原样**,不是抹掉。
+func (a *app) restoreStatusAfterCancel() {
+	a.status = a.statusBeforeDialog
+	a.update()
+}
+
+// addPaths adds loose files (and the direct children of dropped folders).
 func (a *app) addPaths(paths []string) {
 	// 清单里已经有文件夹时不能往里加文件:一批里混两种改名对象,
 	// 目录改名会让文件的路径失效。
@@ -153,6 +164,9 @@ type dialogHooks struct {
 }
 
 func (a *app) openDialog(opts mygo.OpenDialogOptions) ([]string, error) {
+	// 记住打开对话框之前的那句话:用户点取消时底栏要放回它,而不是
+	// 被抹成空串(空串在底栏的渲染里等于"还没有文件")。
+	a.statusBeforeDialog = a.status
 	if a.dialogs.open != nil {
 		return a.dialogs.open(opts)
 	}
@@ -160,6 +174,7 @@ func (a *app) openDialog(opts mygo.OpenDialogOptions) ([]string, error) {
 }
 
 func (a *app) saveDialog(opts mygo.SaveDialogOptions) (string, error) {
+	a.statusBeforeDialog = a.status
 	if a.dialogs.save != nil {
 		return a.dialogs.save(opts)
 	}
@@ -229,8 +244,7 @@ func (a *app) finishPickAndAddDirs(paths []string, err error) {
 		return
 	}
 	if len(paths) == 0 {
-		a.status = ""
-		a.update()
+		a.restoreStatusAfterCancel()
 		return
 	}
 	a.addDirPaths(paths)
@@ -336,8 +350,7 @@ func (a *app) finishPickAndAdd(paths []string, err error) {
 		return
 	}
 	if len(paths) == 0 {
-		a.status = ""
-		a.update()
+		a.restoreStatusAfterCancel()
 		return
 	}
 	a.addPaths(paths)
@@ -379,8 +392,7 @@ func (a *app) finishExportCSV(out string, err error) {
 		return
 	}
 	if out == "" {
-		a.status = ""
-		a.update()
+		a.restoreStatusAfterCancel()
 		return
 	}
 	a.exportTo(out)
@@ -444,8 +456,7 @@ func (a *app) finishImportCSV(paths []string, err error) {
 		return
 	}
 	if len(paths) == 0 {
-		a.status = ""
-		a.update()
+		a.restoreStatusAfterCancel()
 		return
 	}
 	a.importFrom(paths[0])

@@ -24,7 +24,13 @@ func (a *app) undoClear() {
 	a.ops = a.clearedOps
 	a.nextOrder = a.clearedOrder
 	a.sortBy, a.sortDesc = a.clearedSort, a.clearedDesc
+	// 计划属于"清空前的步骤"。用当前的 specKey() 当快照,用户清空后
+	// 改过步骤就会把旧规则算出来的结果标成"当前最新"——于是执行按钮
+	// 亮着,按下去改的是新清单配旧规则。
+	snap := a.snapshotPlan()
+	snap.spec = a.clearedPlanSpec
 	a.clearedFiles, a.clearedOps = nil, nil
+	a.clearedPlanSpec = ""
 	a.clearedOrder = 0
 	a.clearedSort, a.clearedDesc = "", false
 	a.clearedAt = time.Time{}
@@ -32,7 +38,8 @@ func (a *app) undoClear() {
 	// 恢复的是整份旧清单,计划也一起回来:代际号与路径摘要按恢复后的
 	// 清单重新记,不然刚恢复完就显示"计划已过期"。
 	a.bumpFiles()
-	a.storePlan(a.ops, a.snapshotPlan())
+	snap.gen, snap.key = a.filesGen, a.filesSignature()
+	a.storePlan(a.ops, snap)
 	a.assignExtColors(a.currentTheme())
 	a.status = fmt.Sprintf("已恢复 %d 个文件", n)
 	a.update()
@@ -48,6 +55,7 @@ func (a *app) clearUndoExpired() bool {
 // 用户刚做的事。
 func (a *app) dropClearUndo() {
 	a.clearedFiles, a.clearedOps = nil, nil
+	a.clearedPlanSpec = ""
 	a.clearedOrder = 0
 	a.clearedSort, a.clearedDesc = "", false
 	a.clearedAt = time.Time{}
@@ -324,7 +332,14 @@ func (a *app) finishApply(s *applySnapshot, rep core.ApplyReport, err error) {
 		// 文件出了问题。没有失败就一个字都不提。
 		a.status = strings.Join(parts, "，")
 		if rep.Renamed > 0 {
-			a.status += "；可用“撤销上次”退回"
+			// 只有真的写了日志才有"撤销上次"这条路。日志路径为空时
+			// ApplyPlanReport 直接跳过写盘,这时再承诺撤销就是把用户
+			// 引向一个按下去什么也不会发生的按钮。
+			if strings.TrimSpace(s.journal) != "" {
+				a.status += "；可用“撤销上次”退回"
+			} else {
+				a.status += "；未记录操作日志，无法通过“撤销上次”退回"
+			}
 		}
 	}
 	// 改名之后 a.files 里的路径全变了,计划的"文件清单摘要"也要跟着换,

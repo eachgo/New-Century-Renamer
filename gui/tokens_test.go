@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,16 +24,38 @@ import (
 // panes.go/settings.go/material.go/fileinfo.go/icons.go 里的取值根本
 // 没被检查过,所以"收敛完成"只是错觉。
 
-// uiFiles 是所有可能写界面取值的文件。新增界面文件时要加进来。
-var uiFiles = []string{
-	"main.go", "settings_ui.go", "help_ui.go", "rules_editor.go",
-	"panes.go", "settings.go", "material.go", "fileinfo.go", "icons.go",
-	// main.go 拆分出来的界面文件。新增界面文件时要一起加进来,否则
-	// "取值都收敛到阶梯上了"又会变成错觉。
-	"view_catalog.go", "view_steps.go", "view_files.go", "view_statusbar.go",
-	"file_order.go", "io_dialogs.go", "preview_exec.go", "apply_undo.go",
-	"window.go",
-}
+// uiFiles 是所有可能写界面取值的文件。
+//
+// 早先这里是手写清单,结果是"收敛完成"变成错觉:main.go 拆出来的
+// undo_history.go、flows.go、control_look.go、dialog_style.go 都没进来,
+// 新加的界面文件也永远漏检。改成自动枚举 gui/*.go 再减去白名单——
+// 白名单里只放"确实不画界面"的文件,加一个漏检的机会就少一个。
+var uiFiles = func() []string {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		panic("读不了当前目录: " + err.Error())
+	}
+	// nonUI 是不画界面的文件:纯逻辑、平台桩、生成器输出。
+	nonUI := map[string]bool{
+		"tokens_test.go": true,
+		// 平台相关的窗口装饰:只有 syscall 与常量,没有 ui.* 取值。
+		"winborder_windows.go": true,
+		"winborder_other.go":   true,
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if nonUI[name] {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}()
 
 // tokenHits 扫 uiFiles 里所有调用了 name 之一的位置,返回 值 → 出现次数。
 func tokenHits(t *testing.T, names ...string) map[float64]int {
@@ -564,4 +587,53 @@ func sortedStrKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// TestUIFilesCoverEveryDrawingFile 钉住"自动枚举"这件事本身。
+//
+// uiFiles 改成自动枚举之后,漏检的风险从"忘了往清单里加"变成"往 nonUI
+// 里偷偷塞一个画界面的文件"。这里反过来查:白名单里的每个文件都不能
+// 出现 ui.* 调用——它确实不画界面,才有资格待在白名单里。
+func TestUIFilesCoverEveryDrawingFile(t *testing.T) {
+	// 只看"真的写了阶梯取值"的调用:类型签名里的 ui.Color 不算。
+	re := regexp.MustCompile(`\.(Padding|Gap|Radius|FontSize|Width|Height|MinWidth|MaxWidth|MinHeight|MaxHeight|Shrink|Grow)\(\s*[0-9]`)
+	nonUI := []string{"winborder_windows.go", "winborder_other.go"}
+	for _, name := range nonUI {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("读不到 %s: %v", name, err)
+		}
+		// 判据是"有没有写布局取值",不是"有没有提到 ui.":winborder_*.go
+		// 的 ui.Color 只是类型签名,它不排版也不上色。
+		if re.MatchString(string(src)) {
+			t.Errorf("%s 在 nonUI 白名单里,却写了布局/字号取值——它画界面,必须被扫", name)
+		}
+	}
+	// 反向:uiFiles 必须真的覆盖了当前目录下的每个非测试 .go 文件。
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("读不了当前目录: %v", err)
+	}
+	have := make(map[string]bool, len(uiFiles))
+	for _, f := range uiFiles {
+		have[f] = true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if have[name] {
+			continue
+		}
+		ok := false
+		for _, n := range nonUI {
+			if n == name {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Errorf("%s 既不在 uiFiles 也不在 nonUI 白名单里——新增界面文件必须被扫", name)
+		}
+	}
 }

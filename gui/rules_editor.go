@@ -850,7 +850,9 @@ func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label stri
 			// 现在分两档:没碰过 → 中性灰提示(说清这一步会怎么走);
 			// 碰过又清空 → 才是红的。同样的信息,但"还没开始"和
 			// "填错了"不再长成一个样子。
-			ui.Column(c).Gap(4).Children(func() {
+			// FillWidth:不写的话这一列的宽度由内部最宽的那句提示语决定,
+			// 于是「查找」输入框与下方「替换为」右缘对不齐(实测差 44 DIP)。
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				in := markInvalid(ui.TextInput(c, &r.oldStr).Placeholder("查找").Label("查找").FillWidth())
 				// 输入框一有内容就说明碰过了;清空之后 touched 仍留着,
 				// 所以"先填再删"能正确落进红色那一档。
@@ -868,8 +870,11 @@ func (r *guiRule) paramsFields(c *ui.Context, t *ui.Theme, pline func(label stri
 					// 名字。core 里已经拒绝,这里就地说明,省得用户对着一条
 					// 报错的步骤猜是哪一格没填。
 					if r.oldTouched {
-						ui.Text(c, "查找内容不能为空——空字符串会匹配每个字符之间，这一步现在不会执行。").
-							FontSize(12).TextColor(t.Danger).SingleLine()
+						// 不加 SingleLine:这句有三十多个字,单行会把后半句
+						// "这一步现在不会执行"裁掉,而那正是用户最需要看到的部分。
+						// 走 proseIn 而不是裸 ui.Text:成段正文的行高与最大宽度
+						// 由 dialog_style.go 统一,各处自己写 FontSize 会漂。
+						proseIn(c, "查找内容不能为空——空字符串会匹配每个字符之间，这一步现在不会执行。", t.Danger)
 					} else {
 						ui.Text(c, "填上要查找的内容，这一步才会生效。").
 							FontSize(12).TextColor(t.TextMuted)

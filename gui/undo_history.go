@@ -25,6 +25,10 @@ func (a *app) openUndoHistory() {
 	if a.busy {
 		return
 	}
+	// 每次打开都回到顶部:停在上次的滚动位置会让"最新的一批"落在
+	// 视口之外,而用户点开这个弹窗要找的正是它。这一步放在读日志之前,
+	// 免得"没有记录"那条提前返回把旧位置留给下一次成功打开。
+	a.undoScroll = ui.ScrollState{}
 	a.undoBatches = core.ListJournalBatches(a.settings.Journal)
 	if len(a.undoBatches) == 0 {
 		a.status = "没有可撤销的记录"
@@ -81,7 +85,9 @@ func (a *app) undoHistoryDialog(c *ui.Context) {
 						row.Children(func() {
 							ui.Text(c, fmt.Sprintf("第 %d 批", b.Index)).FontSize(12).Bold().
 								TextColor(t.TextMuted).Width(48).Shrink(0)
-							ui.Column(c).Gap(2).Grow(1).Children(func() {
+							// Gap(4) 而不是 2:2 不在间距阶梯上,而这一档("紧凑")
+							// 对两行 12/14px 的小字正合适。
+							ui.Column(c).Gap(4).Grow(1).Children(func() {
 								ui.Text(c, when).FontSize(14).TextColor(t.Text).SingleLine()
 								ui.Text(c, fmt.Sprintf("%d 个文件", b.Count)).FontSize(12).
 									TextColor(t.TextMuted).SingleLine()
