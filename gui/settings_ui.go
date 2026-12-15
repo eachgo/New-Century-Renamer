@@ -55,6 +55,35 @@ func (a *app) closeSettings(commit bool) {
 	a.settingsOpen = false
 }
 
+// commitSettings 是「保存」按钮背后的全部动作。
+//
+// 从视图构建里抽出来,是因为这里有一条"留空必须回填"的规则,而视图
+// 函数没法被测试调用——规则留在闭包里就只能靠人眼守。
+func (a *app) commitSettings() {
+	a.commitAITimeout()
+	a.commitAIConcurrency()
+	a.commitAIPrompt()
+	// 占位符与变更摘要都说"留空用默认",那就必须真的回填默认。
+	// 留空保存会让 a.settings.Journal == "",ApplyPlanReport 于是跳过
+	// 写日志,而底栏仍会说"可用撤销上次退回"——承诺一条不存在的退路。
+	if strings.TrimSpace(a.settingsDraft.Journal) == "" {
+		a.settingsDraft.Journal = defaultJournalPath()
+	}
+	if a.seedFollow {
+		a.settingsDraft.Theme.Seed = ""
+	} else {
+		a.settingsDraft.Theme.Seed = colorHex(a.seedPick)
+	}
+	if err := SaveSettings(a.settingsDraft); err != nil {
+		// 让弹窗开着:错误要出现在用户正看着的地方,而不是被遮住的窗口后面
+		a.saveErr = "保存失败：" + err.Error()
+		return
+	}
+	a.status = "设置已保存（" + settingsPath() + ")"
+	a.saveErr = ""
+	a.closeSettings(true)
+}
+
 // settingsDialog is the settings modal: AI endpoint, journal file, theme,
 // and import/export of the whole settings as JSON — extensible from here.
 //
@@ -265,10 +294,14 @@ func (a *app) settingsDialog(c *ui.Context) {
 					} else {
 						card("AI 接口（OpenAI 兼容）", func() {
 							row("接口地址", func() {
-								ui.TextInput(c, &a.settingsDraft.AI.Base).Placeholder(core.DefaultAIBase + "（留空用这个）").Fill()
+								// Label 是给读屏与表单导航用的:窄屏分支以前漏了,
+								// 于是同一个输入框在宽屏有名字、窄屏只剩占位符。
+								ui.TextInput(c, &a.settingsDraft.AI.Base).Placeholder(core.DefaultAIBase + "（留空用这个）").Fill().
+									Label("接口地址")
 							})
 							row("模型", func() {
-								ui.TextInput(c, &a.settingsDraft.AI.Model).Placeholder(core.DefaultAIModel + "（留空用这个）").Fill()
+								ui.TextInput(c, &a.settingsDraft.AI.Model).Placeholder(core.DefaultAIModel + "（留空用这个）").Fill().
+									Label("模型")
 							})
 							row("API Key", func() {
 								ui.Row(c).Gap(8).Children(func() {
@@ -406,23 +439,7 @@ func (a *app) settingsDialog(c *ui.Context) {
 					a.closeSettings(false)
 				}
 				if ui.PrimaryButton(c, "保存").Radius(6).Clicked() {
-					a.commitAITimeout()
-					a.commitAIConcurrency()
-					a.commitAIPrompt()
-					if a.seedFollow {
-						a.settingsDraft.Theme.Seed = ""
-					} else {
-						a.settingsDraft.Theme.Seed = colorHex(a.seedPick)
-					}
-					if err := SaveSettings(a.settingsDraft); err != nil {
-						// keep the dialog open: the error must be where the
-						// user is looking, not on the covered window behind
-						a.saveErr = "保存失败：" + err.Error()
-					} else {
-						a.status = "设置已保存（" + settingsPath() + ")"
-						a.saveErr = ""
-						a.closeSettings(true)
-					}
+					a.commitSettings()
 				}
 			})
 		})

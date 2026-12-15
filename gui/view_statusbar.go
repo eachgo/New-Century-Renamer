@@ -76,12 +76,17 @@ func (a *app) statusBar(c *ui.Context) {
 			// 那句话——失败原因往往就在被截掉的后半句里。
 			ui.Text(c, a.status).FontSize(12).TextColor(a.statusColor(t)).SingleLine().Ellipsis("…").
 				Tooltip(a.status)
-		} else {
+		} else if len(a.files) == 0 {
 			// 空态只陈述事实,不指挥用户点某个按钮——此刻"执行更名"是禁用的,
 			// 让文案指向它等于把人引到一堵墙上。
 			// 也不再说"先拖文件":中栏这时正摆着四张意图卡,两条路都通,
 			// 底栏再指定一条就等于和旁边那条打架。
 			ui.Text(c, "还没有文件").FontSize(12).TextColor(t.TextMuted)
+		} else {
+			// 有文件、但没有状态可报(比如刚取消了文件选择框)。这时写
+			// "还没有文件"是事实错误:清单就在上面,而且有内容。
+			ui.Text(c, fmt.Sprintf("已加载 %d 个文件", len(a.files))).
+				FontSize(12).TextColor(t.TextMuted)
 		}
 		ui.Spacer(c)
 		// 联网命名可能跑上十几分钟,而这段时间窗口里没有任何出口:唯一

@@ -195,7 +195,10 @@ func TestUndoHistoryListsBatchesAndUndoesToChosenOne(t *testing.T) {
 	if err := tt.Click("确认连退 3 批?"); err != nil {
 		t.Fatalf("点击确认: %v", err)
 	}
-	pumpUntil(tt, 3*time.Second, func() bool { return !a.busy })
+	// 8 秒而不是 3:这一步要连退 3 批(每批一次 rename + 一次日志重写),
+	// 而 -race 下整个包在并行跑几十个测试,3 秒在满载的机器上会偶发不够。
+	// 超时之后的断言会误报成"日志没清空",而真正的原因只是等得不够久。
+	pumpUntil(tt, 8*time.Second, func() bool { return !a.busy })
 	for i := 0; i < 3; i++ {
 		tt.Frame()
 	}

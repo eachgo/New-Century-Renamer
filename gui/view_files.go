@@ -301,6 +301,7 @@ func (a *app) filesView(c *ui.Context) {
 						// 添加顺序、当时的排序,重新拖一遍都找不回来。
 						a.clearedFiles = a.files
 						a.clearedOps = a.ops
+						a.clearedPlanSpec = a.planSpec
 						a.clearedOrder = a.nextOrder
 						a.clearedSort, a.clearedDesc = a.sortBy, a.sortDesc
 						a.clearedAt = time.Now()
@@ -582,7 +583,10 @@ func (a *app) filesView(c *ui.Context) {
 					if showSeq {
 						ui.Text(c, "#"+strconv.Itoa(i+1)).FontSize(12).TextColor(t.TextMuted).
 							Width(seqW).TextAlign(ui.End).Shrink(0).FontFeatures("tnum").
-							Tooltip("这一行是第 " + strconv.Itoa(i+1) + " 个，模板里的 <N> 取这个值")
+							// <N> 只在「追加序号」规则的格式串里生效;模板变量叫
+							// <SEQ>。写 <N> 会被模板引擎判成"不认识的变量"。
+							Tooltip("这一行是第 " + strconv.Itoa(i+1) +
+								" 个，模板里的 <SEQ> 与序号规则都按这个顺序发号")
 					}
 					// 卡内上下 8、卡间 12:内边距必须小于间距,分组才成立
 					// (PUI p.18 的"内 < 外")。两个值都在 4px 网格上。
@@ -652,9 +656,13 @@ func (a *app) filesView(c *ui.Context) {
 								// MinWidth(110):以前是 70,那一档下"第2话"这种短名
 								// 也会被压到只剩两三个字,而 110 正好放得下
 								// "01-…-01.mkv" 这类最常见的形态。
+								// TruncateMiddle 之后中间是省略号:窄栏里最常见的
+								// 就是"01 - Awich…名字.flac",光看行认不出是哪一个。
+								// 悬停给出完整文件名(带扩展名,那正是被截掉的部分)。
 								ui.Text(c, stem).FontSize(14).Padding(2, 10).Radius(6).
 									Background(stemBg).MinWidth(nameMinW).MaxWidth(190).
-									Shrink(1).SingleLine().TruncateMiddle()
+									Shrink(1).SingleLine().TruncateMiddle().
+									Tooltip(stem + ext)
 								if ext != "" {
 									ui.Text(c, ".").FontSize(14).TextColor(t.TextMuted)
 									// Shrink(0):扩展名是最短的一颗胶囊,允许它收缩时

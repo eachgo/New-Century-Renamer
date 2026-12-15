@@ -108,8 +108,23 @@ type app struct {
 	// 清空列表原来只有"再点一下"的确认,点完就没了:31 个文件得重新
 	// 拖一遍,连添加顺序和当时的排序也回不来。删一步能撤回,清空一整
 	// 表更该能——保存的是整份快照,不是"再猜一遍刚才有什么"。
-	clearedFiles  []fileInfo
-	clearedOps    []core.RenameOp
+	clearedFiles []fileInfo
+	clearedOps   []core.RenameOp
+	// clearedPlanSpec 是"被清空时那份计划是按什么步骤算出来的"。
+	// 恢复清单时若直接拿当前 specKey() 当快照,用户清空后改了步骤再点
+	// 「撤销清空」,planStale() 会认为计划是新鲜的——而 a.ops 还是按
+	// 清空前的旧规则算出来的结果,执行下去就是"用旧规则改新清单"。
+	clearedPlanSpec string
+	// statusBeforeDialog 是"打开系统对话框之前底栏写着什么"。取消时放回
+	// 它——取消不是一次状态变更,不该把已有状态抹掉。
+	statusBeforeDialog string
+	// filesSig / filesSigGen / filesSigValid 缓存 filesSignature() 的结果。
+	// filesGen 是"清单变过没有"的唯一真相:所有改 a.files 的地方都必须
+	// 走 bumpFiles(),缓存才成立。
+	filesSig      string
+	filesSigGen   int
+	filesSigFp    string
+	filesSigValid bool
 	clearedOrder  int
 	clearedSort   string
 	clearedDesc   bool

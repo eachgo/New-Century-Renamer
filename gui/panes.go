@@ -136,6 +136,13 @@ func (a *app) restoreSteps() {
 		return
 	}
 	a.steps = flow{Steps: a.settings.Steps}.rules()
+	// 每条步骤都要有自己的 opUID:a.stepList.Key 用它做行的身份,多选集合
+	// a.chosen 也用它。全是 0 时每一行共用同一个 Key——严格模式的 ui.Tester
+	// 会直接 panic,生产里则是行状态串扰(勾选一行,别的行跟着变)。
+	for i := range a.steps {
+		a.stepUID++
+		a.steps[i].opUID = a.stepUID
+	}
 	a.stepSel = -1
 	// lastSpec 留空:第一帧照常跑一次实时预览,右栏一打开就有新名字,
 	// 而不是先显示一片空白再等用户动一下。

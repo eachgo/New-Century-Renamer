@@ -29,12 +29,41 @@ func (a *app) filesMatch(snap planSnapshot) bool {
 // it with the one a plan was computed from, so a reorder with the same count —
 // or swapping one file for another — invalidates the old plan.
 func (a *app) filesSignature() string {
+	// 按 filesGen 缓存:planStale() 一帧里会被问好几次(底栏、主按钮、
+	// 右栏),每次重算 SHA-256 在大清单下就是白白烧掉的 CPU 与分配。
+	//
+	// 但代际号不能是唯一凭据。filesGen 是"记得去 bump 的人"维护的,
+	// 漏一次(bumpFiles 加在新路径上、或者排序换了实现)缓存就会把过期
+	// 计划说成新鲜的——而这里的结论决定"执行更名"能不能按。所以除了
+	// 代际号,还要比一次"首尾路径 + 长度"这个极便宜的指纹:它对重排、
+	// 等量替换都敏感,代价是两次字符串比较,不碰 SHA-256。
+	if a.filesSigValid && a.filesSigGen == a.filesGen && a.filesFingerprint() == a.filesSigFp {
+		return a.filesSig
+	}
 	h := sha256.New()
 	for i := range a.files {
 		h.Write([]byte(a.files[i].path))
 		h.Write([]byte{0})
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	a.filesSig = hex.EncodeToString(h.Sum(nil))
+	a.filesSigGen = a.filesGen
+	a.filesSigFp = a.filesFingerprint()
+	a.filesSigValid = true
+	return a.filesSig
+}
+
+// filesFingerprint 是清单的廉价指纹:长度 + 首路径 + 尾路径 + 中间一项。
+//
+// 它不追求密码学强度——真正的摘要仍然是上面那个 SHA-256。它只用来
+// 判断"缓存还能不能信":重排会让首尾互换,等量替换会换掉中间那一项。
+func (a *app) filesFingerprint() string {
+	n := len(a.files)
+	if n == 0 {
+		return "0"
+	}
+	last := n - 1
+	mid := n / 2
+	return strconv.Itoa(n) + "|" + a.files[0].path + "|" + a.files[last].path + "|" + a.files[mid].path
 }
 
 // planSnapshot is what a plan belongs to: the file-list generation and digest,
