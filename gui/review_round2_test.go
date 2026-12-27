@@ -25,8 +25,10 @@ func TestSavingBlankJournalFillsDefault(t *testing.T) {
 	if strings.TrimSpace(a.settings.Journal) == "" {
 		t.Fatal("留空保存后 Journal 仍是空的:底栏会承诺一条不存在的撤销路径")
 	}
-	if a.settings.Journal != defaultJournalPath() {
-		t.Fatalf("应回填默认日志路径,实际 %q", a.settings.Journal)
+	// 比的是生产代码真正用的那个钩子(TestMain 会把它重定向到临时目录),
+	// 不是 defaultJournalPath 这个"真实路径"实现。
+	if a.settings.Journal != journalFilePath() {
+		t.Fatalf("应回填默认日志路径,实际 %q 期望 %q", a.settings.Journal, journalFilePath())
 	}
 }
 

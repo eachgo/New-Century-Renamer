@@ -14,8 +14,9 @@ import (
 func splitSettingsApp(t *testing.T, s Settings) *app {
 	t.Helper()
 	dst := filepath.Join(t.TempDir(), "ncreamer-settings.json")
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	t.Cleanup(func() { settingsFilePath = settingsPath })
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 	a := &app{stepSel: -1, fileSel: -1, settings: s, stepScrollTo: -1, previewErrStep: -1}
 	return a
 }

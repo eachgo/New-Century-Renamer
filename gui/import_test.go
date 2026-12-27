@@ -20,8 +20,9 @@ func TestImportWaitsForConfirmation(t *testing.T) {
 	if err := ExportSettingsTo(dst, old); err != nil {
 		t.Fatal(err)
 	}
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	defer func() { settingsFilePath = settingsPath }()
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 
 	src := filepath.Join(dir, "import.json")
 	next := defaultSettings()
@@ -60,8 +61,9 @@ func TestImportBacksUpBeforeWriting(t *testing.T) {
 	if err := ExportSettingsTo(dst, old); err != nil {
 		t.Fatal(err)
 	}
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	defer func() { settingsFilePath = settingsPath }()
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 
 	next := defaultSettings()
 	next.AI.Model = "新模型"
@@ -95,8 +97,9 @@ func TestImportDialogListsWhatChanges(t *testing.T) {
 	if err := ExportSettingsTo(dst, old); err != nil {
 		t.Fatal(err)
 	}
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	defer func() { settingsFilePath = settingsPath }()
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 
 	next := defaultSettings()
 	next.AI.Model = "新模型"
@@ -131,8 +134,9 @@ func TestImportCancelKeepsSettings(t *testing.T) {
 	if err := ExportSettingsTo(dst, old); err != nil {
 		t.Fatal(err)
 	}
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	defer func() { settingsFilePath = settingsPath }()
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 
 	next := defaultSettings()
 	next.AI.Model = "新模型"
@@ -167,8 +171,9 @@ func TestImportRefreshesOpenSettingsDraft(t *testing.T) {
 	if err := ExportSettingsTo(dst, old); err != nil {
 		t.Fatal(err)
 	}
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	defer func() { settingsFilePath = settingsPath }()
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 
 	next := defaultSettings()
 	next.AI.Model = "新模型"

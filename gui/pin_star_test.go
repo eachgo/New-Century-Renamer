@@ -13,8 +13,9 @@ import (
 func pinStarApp(t *testing.T) (*app, *ui.Tester) {
 	t.Helper()
 	dir := t.TempDir()
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return filepath.Join(dir, "settings.json") }
-	t.Cleanup(func() { settingsFilePath = settingsPath })
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 	a := &app{stepSel: -1, fileSel: -1, settings: defaultSettings()}
 	a.settings.Journal = filepath.Join(dir, "journal.json")
 	tt := ui.NewTester(a.view, 1280, 800)

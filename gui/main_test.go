@@ -263,7 +263,25 @@ func TestSettingsLivesInTitleBar(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	inTests = true
-	os.Exit(m.Run())
+	// 整个包与开发机的真实配置隔离:设置与操作日志都改到临时目录。
+	//
+	// 不隔离的后果是双向的——测试会读开发机上真实日志(里面有几批记录,
+	// 底栏按钮就变成"撤销上次（N 个）",精确匹配"撤销上次"的用例当场
+	// 变红),也会写真实的设置文件(SaveSettings 直接覆盖)。CI 上没有
+	// 这些文件,所以一直绿着;只有在真的用这个程序的机器上跑测试才会
+	// 撞上,最难查。
+	dir, err := os.MkdirTemp("", "ncreamer-test-config")
+	if err != nil {
+		os.Exit(m.Run())
+	}
+	prevSettings, prevJournal, prevLegacy := settingsFilePath, journalFilePath, legacySettingsFilePath
+	settingsFilePath = func() string { return filepath.Join(dir, settingsFile) }
+	journalFilePath = func() string { return filepath.Join(dir, "journal.json") }
+	legacySettingsFilePath = func() string { return "" }
+	code := m.Run()
+	settingsFilePath, journalFilePath, legacySettingsFilePath = prevSettings, prevJournal, prevLegacy
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // The derived theme keeps WCAG text contrast on both appearances, and

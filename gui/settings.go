@@ -124,8 +124,18 @@ func defaultJournalPath() string {
 	return filepath.Join(dir, "ncreamer", "journal.json")
 }
 
+// journalFilePath 是 defaultJournalPath 的变量钩子,和 settingsFilePath
+// 同一套理由:测试在 TestMain 里把两者一起重定向到临时目录,一次运行
+// 既不读也不写开发机上的真实日志与设置。
+//
+// 以前只有 settingsFilePath 有钩子,日志路径没有,于是 defaultSettings()
+// 永远指向真实日志:开发机上日志里有记录时,底栏按钮文案会变成
+// "撤销上次（N 个）",而用例里精确匹配"撤销上次"的断言就红——CI 上没
+// 这个文件,一直绿着,问题只在有真实使用的机器上复现。
+var journalFilePath = defaultJournalPath
+
 func defaultSettings() Settings {
-	s := Settings{Journal: defaultJournalPath()}
+	s := Settings{Journal: journalFilePath()}
 	// 接口地址/模型默认留空,而不是写死 https://api.openai.com/v1。
 	//
 	// SetAIConfig 的 override 优先于 NCREAMER_AI_BASE/MODEL,所以默认值

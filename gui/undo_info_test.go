@@ -195,12 +195,24 @@ func TestUndoHistoryListsBatchesAndUndoesToChosenOne(t *testing.T) {
 	if err := tt.Click("确认连退 3 批?"); err != nil {
 		t.Fatalf("点击确认: %v", err)
 	}
-	// 8 秒而不是 3:这一步要连退 3 批(每批一次 rename + 一次日志重写),
-	// 而 -race 下整个包在并行跑几十个测试,3 秒在满载的机器上会偶发不够。
-	// 超时之后的断言会误报成"日志没清空",而真正的原因只是等得不够久。
-	pumpUntil(tt, 8*time.Second, func() bool { return !a.busy })
-	for i := 0; i < 3; i++ {
-		tt.Frame()
+	// 等「三批真的退回去了」这个结果,而不是等 !a.busy 这个瞬时状态。
+	//
+	// 以前等的是 !a.busy:可它在点击被处理之前就已经成立(撤销还没开始,
+	// busy 自然还是 false),于是 pumpUntil 第一次检查就返回,等于没等;
+	// 整包 -race 满载时更明显,后面那句"应已退回"就会偶发失败。改成把
+	// 文件与日志一起作为结束条件:只有真正退完才算数,等待时长不再是
+	// 正确性的一部分。
+	restored := func() bool {
+		for _, n := range []string{"a", "b", "c"} {
+			if _, err := os.Stat(filepath.Join(dir, n+".txt")); err != nil {
+				return false
+			}
+		}
+		return core.JournalCount(a.settings.Journal) == 0
+	}
+	if !pumpUntil(tt, 10*time.Second, func() bool { return !a.busy && restored() }) {
+		t.Fatalf("连退 3 批没有完成:busy=%v 剩余可撤=%d",
+			a.busy, core.JournalCount(a.settings.Journal))
 	}
 
 	// 三批都退回去了,日志清空。

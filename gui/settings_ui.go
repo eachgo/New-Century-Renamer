@@ -67,7 +67,7 @@ func (a *app) commitSettings() {
 	// 留空保存会让 a.settings.Journal == "",ApplyPlanReport 于是跳过
 	// 写日志,而底栏仍会说"可用撤销上次退回"——承诺一条不存在的退路。
 	if strings.TrimSpace(a.settingsDraft.Journal) == "" {
-		a.settingsDraft.Journal = defaultJournalPath()
+		a.settingsDraft.Journal = journalFilePath()
 	}
 	if a.seedFollow {
 		a.settingsDraft.Theme.Seed = ""
@@ -223,8 +223,8 @@ func (a *app) settingsDialog(c *ui.Context) {
 									row("操作日志", func() {
 										// 完整路径通常比这一行宽,输入框里只看得到开头;
 										// Tooltip 给出完整值,不必把光标拖到末尾去读。
-										ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(defaultJournalPath()).Fill().
-											Label("操作日志路径").Tooltip(defaultJournalPath())
+										ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(journalFilePath()).Fill().
+											Label("操作日志路径").Tooltip(journalFilePath())
 									})
 								})
 								card("主题", func() {
@@ -350,8 +350,8 @@ func (a *app) settingsDialog(c *ui.Context) {
 						})
 						card("文件", func() {
 							row("操作日志", func() {
-								ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(defaultJournalPath()).Fill().
-									Label("操作日志路径").Tooltip(defaultJournalPath())
+								ui.TextInput(c, &a.settingsDraft.Journal).Placeholder(journalFilePath()).Fill().
+									Label("操作日志路径").Tooltip(journalFilePath())
 							})
 						})
 						card("主题", func() {

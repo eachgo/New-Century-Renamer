@@ -15,8 +15,9 @@ import (
 func stepsSettingsApp(t *testing.T) (*app, string) {
 	t.Helper()
 	dst := filepath.Join(t.TempDir(), "ncreamer-settings.json")
+	prevSettingsPath := settingsFilePath
 	settingsFilePath = func() string { return dst }
-	t.Cleanup(func() { settingsFilePath = settingsPath })
+	t.Cleanup(func() { settingsFilePath = prevSettingsPath })
 	a := &app{stepSel: -1, fileSel: -1, settings: defaultSettings(), stepScrollTo: -1, previewErrStep: -1}
 	return a, dst
 }
