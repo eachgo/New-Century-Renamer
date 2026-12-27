@@ -539,17 +539,21 @@ func (r extRule) Apply(ctx *Ctx, dir, name string) (string, error) {
 	return stem + "." + string(r), nil
 }
 
-func splitExt(name string) (stem, ext string) {
+// SplitExt splits a bare file name into stem and ".ext" (including the dot).
+// Leading dots (".gitignore") and trailing dots ("foo.") stay in stem; any
+// non-empty suffix after the last dot — including extensions with spaces such
+// as ".jpge bak" or ". jpge" — is returned as ext so scope=ext, ext=, and the
+// GUI extension pill all agree with the OS.
+func SplitExt(name string) (stem, ext string) {
 	i := strings.LastIndexByte(name, '.')
 	if i <= 0 || i == len(name)-1 {
 		return name, ""
 	}
-	e := name[i:]
-	// a "dot" followed by spaces / containing spaces is not an extension
-	if strings.ContainsAny(e, " \t") {
-		return name, ""
-	}
-	return name[:i], e
+	return name[:i], name[i:]
+}
+
+func splitExt(name string) (stem, ext string) {
+	return SplitExt(name)
 }
 
 // ---- seq / num: numbering with grouping, padding, letters, template ----
@@ -792,8 +796,13 @@ func (sanitizeRule) Apply(ctx *Ctx, dir, name string) (string, error) {
 		return r
 	}, name)
 	s = strings.TrimRight(s, " .")
-	// also trim leading spaces per stem segment
+	// also trim leading/trailing spaces on the stem, except when the dot is
+	// followed by a space (e.g. "bad . name"), where trimming only the left
+	// side of the dot would collapse " . " into ". ".
 	stem, ext := splitExt(s)
+	if strings.HasPrefix(ext, ". ") {
+		return strings.TrimSpace(s), nil
+	}
 	stem = strings.TrimSpace(stem)
 	return stem + ext, nil
 }

@@ -59,13 +59,11 @@ func listModeMismatch(existing []fileInfo, isDir bool) string {
 	return ""
 }
 
-// filepathSplitName splits a bare file name into stem and ".ext".
+// filepathSplitName splits a bare file name into stem and ".ext", sharing
+// core.SplitExt so the extension pill in the file list always matches what
+// scope=ext and scope=name act on.
 func filepathSplitName(name string) (stem, ext string) {
-	i := strings.LastIndexByte(name, '.')
-	if i <= 0 {
-		return name, ""
-	}
-	return name[:i], name[i:]
+	return core.SplitExt(name)
 }
 
 func statFile(p string) fileInfo {

@@ -190,7 +190,7 @@ sequenceDiagram
 
 1. `<AI:…>` 解析失败的文件被标记为错误并**原样保留**，不会改名字面量 `<AI:…>` 或空片段（`core/pipeline.go:87-95`，`core/ai.go:305-310`）。
 2. 大小写/全角半角这类"同一文件换个写法"的改名走**临时名中转**（`core/pipeline.go:584-599` `rename`），否则在不区分大小写的卷上 OS 会拒绝。
-3. `splitExt` 只把"点后无空格"的部分当扩展名（`core/rules.go:493-509`），`a.b c.txt` 的 stem 是整个 `a.b c`。
+3. `SplitExt` 按最后一个 `.` 切分扩展名（`core/rules.go`），与 GUI 卡片显示保持同源；仅前导点（`.gitignore`）与尾随点（`foo.`）不拆扩展名，带空格的扩展名（如 `.jpge bak`）照常识别。
 4. seq 的组计数器 `Counters` 跨文件共享于整批（`core/pipeline.go:52`），`group:ext|dir` 决定计数是否重开。
 
 ---

@@ -80,7 +80,7 @@ stateDiagram-v2
 
 ## 易错点（源码注释明示）
 
-1. **`splitExt` 保守判定**（`core/rules.go:493-509`）：点后含空格/制表符不算扩展名；`i <= 0`（点在开头，如 `.gitignore`）也不算——`.gitignore` 的 stem 是 `.gitignore` 整体。
+1. **`SplitExt` / `splitExt` 切分规则**（`core/rules.go`）：按最后一个 `.` 切分（与 OS 及 GUI 扩展名胶囊同源），允许扩展名含空格（如 `.jpge bak`）；仅 `i <= 0`（点在开头，如 `.gitignore`）或 `i == len(name)-1`（点在末尾，如 `foo.`）时不拆扩展名。
 2. **`replaceRule.Apply` 有第二道空串闸**（`core/rules.go:339-343`）：规则可能来自导入 JSON 或调用方直接构造、绕过 `newReplaceRule`，此时空查找串必须"什么都不做"。
 3. **`unknownVars` 放行纯数字**（`core/rules.go:253-269`）：`track<3>` 这种合法文件名不报"不认识的变量"。
 4. **seq 计数器 key**（`core/rules.go:604`）：`"seq|" + 组键`；组键为扩展名或目录。注意 `Counters` 由 pipeline 创建并在整批共享，单文件单独调用 `Apply` 时若 `Counters` 为 nil 会就地建一个（每次从 start 重新计）。
