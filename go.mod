@@ -1,11 +1,11 @@
 module ncreamer
 
-go 1.22.5
+go 1.26.0
 
 require (
 	github.com/longbridgeapp/opencc v0.3.13
 	github.com/mozillazg/go-pinyin v0.21.0
-	golang.org/x/image v0.12.0
+	golang.org/x/image v0.49.0
 )
 
 require (
